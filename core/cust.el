@@ -53,11 +53,6 @@
   "Extra load-path root."
   :type '(repeat string))
 
-(defcustom im.system-terminal (cond (IS-WIN "start cmd %s")
-                                    ((executable-find "alacritty") "alacritty --working-directory %s -t floater"))
-  "System terminal, %s for workding directory."
-  :type 'string)
-
 ;; personal minor mode
 
 (defvar imfine-mode-map (make-sparse-keymap))
@@ -167,7 +162,7 @@
                 (add-to-list 'im.external-paths (loce "bin/mac"))
                 (add-to-list 'im.external-paths "/opt/homebrew/bin")
                 (add-to-list 'im.external-paths "~/.local/bin/"))
-      (IS-LINUX (add-to-list 'im.external-paths (loce "bin"))
+      (IS-NIX (add-to-list 'im.external-paths (loce "bin"))
                 (add-to-list 'im.external-paths (loce "bin/nix"))))
 
 (dolist (d im.external-paths exec-path)
@@ -249,9 +244,9 @@
 (when IS-G
   (require 'server)
   (setq server-auth-dir (locc "server/"))
-  (unless (server-running-p)
+  (unless (eq (server-running-p server-name) t)
     (ignore-errors
-      (delete-file (concat server-auth-dir "server")))
+      (delete-file (expand-file-name server-name server-auth-dir)))
     (server-start)))
 
 

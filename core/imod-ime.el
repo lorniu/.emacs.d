@@ -97,7 +97,7 @@ Layout=
 
 [GroupOrder]
 0=Default"
-  IS-LINUX)
+  IS-NIX)
 
 (ime:with-file fcitx:conf/classicui.conf
   "Vertical Candidate List=False
@@ -105,7 +105,7 @@ PerScreenDPI=False
 Font=\"Noto Sans Mono 15\"
 Theme=Material-Color-Red
 DarkTheme=Material-Color-Yellow"
-  IS-LINUX)
+  IS-NIX)
 
 (ime:with-file rime:default.custom.yaml
   "patch:
@@ -151,72 +151,51 @@ DarkTheme=Material-Color-Yellow"
 
 (ime:with-file rime:weasel.custom.yaml
   "patch:
-  global_ascii: true
+  global_ascii: false
+  app_options:
+    cmd.exe:        { ascii_mode: true }
+    pwsh.exe:       { ascii_mode: true }
+    powershell.exe: { ascii_mode: true }
+    conhost.exe:    { ascii_mode: true }
+    bash.exe:       { ascii_mode: true }
+    mintty.exe:     { ascii_mode: true }
+    windowsterminal.exe: { ascii_mode: true }
+    wt.exe:         { ascii_mode: true }
+    emacs.exe:      { ascii_mode: true }
   show_notifications: false
-  # style/color_scheme: purity_of_form_custom # aqua, google, youtube
-  style/+:
-    label_format: \"%s\"
-    inline_preedit: true
-    font_point: 13
-    label_font_point: 13
-    comment_font_point: 11
-    horizontal: true
-    color_scheme: wechat
-    layout:
-      max_height: 0
-      max_width: 1200
-      min_width: 10
-      margin_x: 10
-      margin_y: 8
-      candidate_spacing: 24
-      hilite_spacing: 6
-      hilite_padding: 3
-      hilite_padding_x: 8
-      corner_radius: 8
-      round_corner: 8
-      shadow_radius: 4
-  preset_color_schemes/+:
-    wechat:
-      name: \"微信／Wechat\"
-      text_color: 0x424242
-      label_color: 0x999999
-      back_color: 0xFFFFFF
-      border_color: 0xFFFFFF
-      comment_text_color: 0x999999
-      candidate_text_color: 0x3c3c3c
-      hilited_comment_text_color: 0xFFFFFF
-      hilited_back_color: 0x79af22
-      hilited_text_color: 0xFFFFFF
-      hilited_label_color: 0xFFFFFF
-      hilited_candidate_back_color: 0x79af22
-      shadow_color: 0x20000000
+  show_notifications_time: 800
+  style/display_tray_icon: true # 同时要关闭任务栏设置里的输入法图标
+  style/color_scheme: google
 " IS-WIN)
 
 (ime:with-file rime:rime_ice.custom.yaml
   (concat "patch:
   switches:
     - name: ascii_mode
-      states: [中, A]
+      states: [ 中, Ａ ]
       reset: 1
     - name: ascii_punct
-      states: [¥, $]
-      reset: 0
+      states: [ ¥, $ ]
     - name: traditionalization
-      states: [简, 繁]
-      reset: 0
+      states: [ 简, 繁 ]
     - name: emoji
-      states: [💀, 😄]
-      reset: 0
+      states: [ 💀, 😄 ]
+      reset: 1
     - name: full_shape
-      states: [半角, 全角]
-      reset: 0
+      states: [ 半角, 全角 ]
+    - name: search_single_char
+      states: [ 正常, 单字 ]
+      abbrev: [ 词, 单 ]
   grammar:
     language: wanxiang-lts-zh-hans
-    collocation_max_length: 5
-    collocation_min_length: 2
-  translator/contextual_suggestions: true
-  translator/max_homophones: 7
-  translator/max_homographs: 7"))
+    collocation_max_length: 6
+    collocation_min_length: 3
+    collocation_penalty: -14
+    non_collocation_penalty: -6
+    weak_collocation_penalty: -100
+    rear_penalty: -20
+  translator/contextual_suggestions: false # turn it true if grammar disabled
+  translator/max_homophones: 8"))
 
 (ime:with-file rime:luna_pinyin.custom.yaml
   "patch:
@@ -231,31 +210,23 @@ DarkTheme=Material-Color-Yellow"
       states: [ 半角, 全角 ]
       reset: 0")
 
-(defun ime/rime:wanxiang-lmdg.gram (&optional skip-check)
-  (interactive "P")
+(defun ime/rime:wanxiang-lmdg.gram ()
+  (interactive)
   (let ((file (expand-file-name "wanxiang-lts-zh-hans.gram" ime:rime-user-data-dir)))
     (if (file-exists-p file)
         (message "File `%s' already exists" file)
-      (pdd-let*
-          ((md5sum1 (unless skip-check
-                      (pdd "https://github.com/amzxyz/RIME-LMDG/releases/download/LTS/md5sum.txt"
-                        (lambda (r) (car (split-string r))))))
-           (md5sum2 (pdd-with-progress-reporter "https://github.com/amzxyz/RIME-LMDG/releases/download/LTS/wanxiang-lts-zh-hans.gram"
-                      (lambda (r)
-                        (let ((coding-system-for-write 'no-conversion))
-                          (write-region r nil file))
-                        (pdd-exec t `[md5sum ,file]
-                          :done (lambda (r) (car (split-string r))))))))
-        (when (and (null skip-check) (equal (await md5sum1) (await md5sum2)))
-          (user-error "MD5SUM check failed, maybe you should delete %s and download again." file))
-        (message "The gram file is ready.")))))
+      ;; https://cnb.cool/amzxyz/rime-wanxiang/-/releases/download/model/wanxiang-lts-zh-hans.gram
+      (pdd-with-progress-reporter "https://github.com/amzxyz/rime-wanxiang-data/releases/download/LTS/wanxiang-lts-zh-hans.gram"
+        (lambda (r)
+          (let ((coding-system-for-write 'no-conversion))
+            (write-region r nil file)))))))
 
 (defun ime/guide-rime-installation ()
   (interactive)
   (im:with-current-view-buffer (get-buffer-create "*Input Method Tips*")
     :focus t :keywords '(("#.*" . 'font-lock-comment-face))
     (cond
-     (IS-LINUX (insert
+     (IS-NIX (insert
                 (format "Install packages:
 
   pacman -S fcitx5-im fcitx5-rime rime-ice-git
@@ -278,8 +249,8 @@ Add to .xinitrc or .profile:
 Execute commands to generate files:
 
   M-x ime/rime:default.custom.yaml   # Global
-  M-x ime/rime:rime_ice.custom.yaml  # Rime Schema
   M-x ime/rime:wanxiang-lmdg.gram    # Rime Gramma (Download)
+  M-x ime/rime:rime_ice.custom.yaml  # Rime Schema
   M-x ime/fcitx:profile              # Fcitx
   M-x ime/fcitx:conf/classicui.conf  # Fcitx Theme (Optional)
 
@@ -301,8 +272,8 @@ Execute commands to generate files:
 
   M-x ime/rime:default.custom.yaml   # Global
   M-x ime/rime:squirrel.custom.yaml  # Style
-  M-x ime/rime:rime_ice.custom.yaml  # Schema
   M-x ime/rime:wanxiang-lmdg.gram    # Gramma (Download)
+  M-x ime/rime:rime_ice.custom.yaml  # Schema
 
 Remove default ABC input method:
 
@@ -313,23 +284,18 @@ Remove default ABC input method:
 That's all."))
 
      (IS-WIN (insert
-              (format "Install packages:
+              (format "Install packages (powershell):
 
-  rm -rf %s
+  rm %s -Recurse -Force
   git clone https://github.com/iDvel/rime-ice.git %s --depth 1
-  winget install Weasel (under cmd)
+  winget install Weasel -i
 
 Execute commands to generate files:
 
   M-x ime/rime:default.custom.yaml   # Global
   M-x ime/rime:weasel.custom.yaml    # Style
-  M-x ime/rime:rime_ice.custom.yaml  # Schema
   M-x ime/rime:wanxiang-lmdg.gram    # Gramma (Download)
-
-To disable Ctrl+Space | avoid first letter lost:
-
-  reg delete \"HKCU\\Control Panel\\Input Method\\Hot Keys\\00000070\" /f
-  reg add \"HKCU\\Software\\Microsoft\\InputMethod\\Settings\\Common\" /v TouchKeyboardHasEverShown /t REG_DWORD /d 0 /f
+  M-x ime/rime:rime_ice.custom.yaml  # Schema
 " ime:rime-user-data-dir ime:rime-user-data-dir)))
 
      (t (insert "NO Tips for current OS.")))))
@@ -345,7 +311,7 @@ Q(iu) W(ia,ua) E(e) R(uan) T(ue,ve) Y(ing,uai) U(sh,u) I (ch,i) O(o,uo) P(un)\n
    Z(ei) X(ie) C(iao) V(zh,ui,v) B(ou) N(in) M(ian)\n\n
 a aa | ang ah | e ee | eng eg | o oo | ai an ao ei en er ou")))
 
-(when IS-LINUX
+(when IS-NIX
   (defun ime/reload-rime ()
     "Helper to reload/redeploy fcitx/rime."
     (interactive)
