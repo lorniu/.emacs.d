@@ -109,7 +109,7 @@
 
 ;;; Load external/private configuration
 
-(let ((dir "~/.notes/share/lisp/"))
+(let ((dir "~/.notes.d/share/lisp/"))
   (load (merge-pathnames "init.lisp" dir) :verbose t)
   (load (merge-pathnames (string-downcase (format nil "init-~a.lisp" (machine-instance))) dir)
         :verbose t :if-does-not-exist nil))

@@ -133,7 +133,7 @@
 
 (defun:filter-args org-publish--sitemap-files-to-lisp (args)
   "Sort files according filename instead of title.
-Add missing directories, e.g. ~/.notes/Data/, this maybe a bug."
+Add missing directories, e.g. ~/.notes.d/Data/, this maybe a bug."
   (let (files)
     (dolist (f (car args))
       (when (directory-name-p f)

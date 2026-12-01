@@ -148,7 +148,7 @@ configs = def
   }
   `additionalKeys` myBindings2 `additionalKeys` myBindings1 `additionalKeys` myBindings4 `additionalKeysP` myBindings3 `additionalMouseBindings` myMouseBindings
 
-configdir        = "~/.notes/share/xmonad/"
+configdir        = "~/.notes.d/share/xmonad/"
 wss              = ["1.W", "2.M", "3.T", "4.S", "f", "6", "IMG", "8", "NSP"]
 
 myTerminal       = "alacritty"

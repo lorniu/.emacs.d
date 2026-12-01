@@ -1,4 +1,4 @@
-param($title, $message, $timeout)
+﻿param($title, $message, $timeout)
 
 # 加载 Winform 程序集,使用 Out-Null 抑制输出
 [system.Reflection.Assembly]::LoadWithPartialName('System.Windows.Forms') | Out-Null

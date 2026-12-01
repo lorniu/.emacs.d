@@ -11,9 +11,9 @@ fi
 host=$1
 hostdir=$1
 acme="$HOME/.acme.sh/acme.sh "
-env_file=$HOME/.notes/share/ssl-cert/env
-www=$HOME/.notes/webapp/html
-dest=$HOME/.notes/share/ssl-cert
+env_file=$HOME/.notes.d/share/ssl-cert/env
+www=$HOME/.notes.d/webapp/html
+dest=$HOME/.notes.d/share/ssl-cert
 
 if [ ! -d $dest ]; then
     echo Directory $dest is not exist.
@@ -55,7 +55,7 @@ if [[ $host == "*"* ]]; then
     hostdir="x.${host:2}"
 else
     # http-01 style, make sure nginx is runing
-    # [校验域名方式] 将会在 nginx 的主目录 (.notes/webapp/html/) 下创建 /.well-known 文件夹，测试能联通后删除
+    # [校验域名方式] 将会在 nginx 的主目录 (.notes.d/webapp/html/) 下创建 /.well-known 文件夹，测试能联通后删除
     if [ ! -d "~/.acme.sh/$host" ]; then
         echo "Make new key cert files (http)..."
         ( set -x; $acme --force --issue -d $host --webroot $www )  # --standalone

@@ -11,7 +11,7 @@
   :group 'emacs
   :prefix "im.")
 
-(defcustom org-directory (im:the-file "~/.notes/" "~/org")
+(defcustom org-directory (im:the-file "~/.notes.d/" "~/org")
   "Main Directory for Agenda/Notes/Diary and others."
   :type 'directory)
 
