@@ -215,11 +215,14 @@ DarkTheme=Material-Color-Yellow"
   (let ((file (expand-file-name "wanxiang-lts-zh-hans.gram" ime:rime-user-data-dir)))
     (if (file-exists-p file)
         (message "File `%s' already exists" file)
-      ;; https://cnb.cool/amzxyz/rime-wanxiang/-/releases/download/model/wanxiang-lts-zh-hans.gram
-      (pdd-with-progress-reporter "https://github.com/amzxyz/rime-wanxiang-data/releases/download/LTS/wanxiang-lts-zh-hans.gram"
-        (lambda (r)
-          (let ((coding-system-for-write 'no-conversion))
-            (write-region r nil file)))))))
+      (let ((url (completing-read "Download from: "
+                                  (list "https://cnb.cool/amzxyz/rime-wanxiang/-/releases/download/model/wanxiang-lts-zh-hans.gram"
+                                        "https://github.com/amzxyz/rime-wanxiang-data/releases/download/LTS/wanxiang-lts-zh-hans.gram")
+                                  nil t)))
+        (pdd-with-progress-reporter url
+          (lambda (r)
+            (let ((coding-system-for-write 'no-conversion))
+              (write-region r nil file))))))))
 
 (defun ime/guide-rime-installation ()
   (interactive)

@@ -2,7 +2,7 @@
 
 #.(read-directory-name "Where is nginx: " "/opt/" nil t)
 
-src=/home/vip/.notes/x.share/nginx
+src=/home/vip/.notes.d/x.share/nginx
 dst=${1:-/opt/nginx/}
 
 if [ ! -d $dst ]; then

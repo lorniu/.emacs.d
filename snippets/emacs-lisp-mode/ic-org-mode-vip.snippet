@@ -7,14 +7,14 @@
 
 (defun im.sync-notes.html-to-vps (&optional _)
   (interactive)
-  (let ((script "~/.notes/scripts/notes-publish-to-vps.sh"))
+  (let ((script "~/.notes.d/scripts/notes-publish-to-vps.sh"))
     (if (file-exists-p script)
         (im.interactive-script script "*note-publish-post-script-log*")
       (message "[sync-notes] No file %s found" script))))
 
 (defun im.reload-notes.server-on-vps ()
   (interactive)
-  (when (and default-directory (string-match-p "/.notes/" default-directory))
+  (when (and default-directory (string-match-p "/.notes.d/" default-directory))
     (alert "Reloading remote server..." :timeout 120 :severity 'low :title "Reload" :id 12879)
     (url-retrieve (format "https://%s/sys/pull-and-reload" im.host)
                   (lambda (_)
