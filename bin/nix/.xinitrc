@@ -3,13 +3,6 @@
 [ -f ~/.Xmodmap ] && xmodmap ~/.Xmodmap &
 [ -f ~/.Xresources ] && xrdb -merge ~/.Xresources &
 
-# input method
-
-export GTK_IM_MODULE=fcitx
-export QT_IM_MODULE=fcitx
-export SDL_IM_MODULE=fcitx
-export XMODIFIERS=@im=fcitx
-
 # session
 
 case ${1:-xmonad} in

@@ -102,9 +102,10 @@ Layout=
 (ime:with-file fcitx:conf/classicui.conf
   "Vertical Candidate List=False
 PerScreenDPI=False
-Font=\"Noto Sans Mono 15\"
-Theme=Material-Color-Red
-DarkTheme=Material-Color-Yellow"
+WheelForPaging=True
+Font=\"Noto Sans Mono 13\"
+Theme=Material-Color-Indigo
+DarkTheme=Material-Color-Indigo"
   IS-NIX)
 
 (ime:with-file rime:default.custom.yaml
@@ -141,7 +142,10 @@ DarkTheme=Material-Color-Yellow"
     - { when: has_menu,  accept: Control+m, send: Return }
     - { when: composing, accept: Control+m, send: Return }
     - { when: always, accept: Control+Shift+f9, toggle: full_shape }
-  switcher/hotkeys: [Control+Shift+F8]")
+  switcher/hotkeys: [Control+Shift+F8]
+  \"punctuator/half_shape/`\": \"`\"
+  \"punctuator/full_shape/`\": \"`\"
+")
 
 (ime:with-file rime:squirrel.custom.yaml
   "patch:
@@ -164,7 +168,7 @@ DarkTheme=Material-Color-Yellow"
     emacs.exe:      { ascii_mode: true }
   show_notifications: false
   show_notifications_time: 800
-  style/display_tray_icon: true # 同时要关闭任务栏设置里的输入法图标
+  style/display_tray_icon: true # disable sys-im-icon on taskbar
   style/color_scheme: google
 " IS-WIN)
 
@@ -212,7 +216,7 @@ DarkTheme=Material-Color-Yellow"
 
 (defun ime/rime:wanxiang-lmdg.gram ()
   (interactive)
-  (let ((file (expand-file-name "wanxiang-lts-zh-hans.gram2" ime:rime-user-data-dir)))
+  (let ((file (expand-file-name "wanxiang-lts-zh-hans.gram" ime:rime-user-data-dir)))
     (if (file-exists-p file)
         (message "File `%s' already exists" file)
       (let* ((url (completing-read "Download from: "
@@ -244,7 +248,7 @@ DarkTheme=Material-Color-Yellow"
   git clone https://github.com/iDvel/rime-ice.git %s --depth 1
 
 
-Add to .xinitrc or .profile:
+Add to ~/.xinitrc or ~/.profile, or /etc/environment:
 
   export GTK_IM_MODULE=fcitx
   export QT_IM_MODULE=fcitx
@@ -262,6 +266,7 @@ Execute commands to generate files:
 Others:
 
   $ fcitx5-configtool
+  $ rime_deployer --build
   $ fcitx5-remote -r
 
 Then reboot, all will be OK." ime:rime-user-data-dir ime:rime-user-data-dir)))

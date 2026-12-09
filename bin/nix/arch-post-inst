@@ -1,0 +1,1098 @@
+#!/usr/bin/env bash
+# arch-post-inst - Arch Linux baseline, one module per concern.
+#
+#   ./arch-post-inst                  list modules, run the selection
+#   ./arch-post-inst pkg xmonad       run these modules
+#   ./arch-post-inst -d all           print the plan, change nothing
+#   ./arch-post-inst all              default + app (no gui/misc)
+#   ./arch-post-inst -n svarch        override hostname
+#
+
+set -euo pipefail
+
+CONF_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/arch-post-inst.conf"
+
+PCNAME=${PCNAME:-svarch}
+EMACS_REPO=${EMACS_REPO:-git@github.com:lorniu/.emacs.d}
+NOTES_REPO=${NOTES_REPO:-git@ssh.bitbucket.org:lorniu/.notes}
+
+[[ -f $CONF_FILE ]] && source "$CONF_FILE"
+
+DRY_RUN=false
+HELP=false
+ARGS=()
+
+need_arg() { [[ -n $2 ]] || { say "! $1 needs an argument"; exit 2; }; }
+
+parse_args() {
+    while (($#)); do
+        case $1 in
+            -d|--dry-run)  DRY_RUN=true ;;
+            -n|--hostname) need_arg "$1" "${2:-}"; PCNAME=$2; shift ;;
+            -h|--help)     HELP=true ;;
+            -*)            say "! unknown option: $1"; exit 2 ;;
+            *)             ARGS+=("$1") ;;
+        esac
+        shift
+    done
+}
+
+save_config() {
+    $DRY_RUN && return 0
+    mkdir -p "$(dirname "$CONF_FILE")" 2>/dev/null || true
+    printf 'PCNAME=%q\nEMACS_REPO=%q\nNOTES_REPO=%q\n' \
+        "$PCNAME" "$EMACS_REPO" "$NOTES_REPO" >"$CONF_FILE" 2>/dev/null ||
+        { say "! cannot write $CONF_FILE"; exit 1; }
+}
+
+# ---------------------------------------------------------------- output
+
+if [[ -t 2 && -z ${NO_COLOR:-} ]]; then
+    C_HEAD=$'\e[36m' C_HEAD_T=$'\e[36m' C_ID=$'\e[1m' C_OFF=$'\e[0m'
+    C_WARN=$'\e[1;31m' C_WARN_T=$'\e[1;31m'
+    C_SAME=$'\e[1;32m' C_SAME_T=$'\e[32m'
+    C_SECT=$'\e[1;34m' C_SECT_T=$'\e[34m'
+    C_INFO=$'\e[1;31m' C_INFO_T=$'\e[35m'
+    C_CODE=$'\e[1;32m' C_CODE_T=$'\e[3;32m'
+    C_PLAN=$'\e[1;35m' C_PLAN_T=$'\e[3;35m'
+else
+    C_HEAD= C_HEAD_T= C_ID= C_OFF=
+    C_WARN= C_WARN_T= C_SAME= C_SAME_T= C_SECT= C_SECT_T=
+    C_INFO= C_INFO_T= C_CODE= C_CODE_T= C_PLAN= C_PLAN_T=
+fi
+
+NL=1 # last line already blank?
+_nl() { ((NL)) || printf '\n' >&2; NL=1; }
+
+# say [-h|-i|-kind TYPE] [-c SGR] [-C SGR] [-j] [-N] TEXT...
+#   TYPE: head info same sect warn item; -h/-i mean head/info.
+#   Without TYPE the prefix picks it and is stripped:
+#     == head  # info  * sect  ! warn  = same  else item
+#   Explicit TYPE only styles the text; leading \n's add blank lines.
+#   -c/-C override mark/text SGR, -j joins, -N indents N spaces (head 0, others 3).
+say() {
+    local kind= join=0 c_mark= c_text= indent=
+    local -a words=()
+    while (($#)); do
+        case $1 in
+            -h) kind=head ;;
+            -i) kind=info ;;
+            -kind|--kind) kind=${2-}; (($# > 1)) && shift ;;
+            -j) join=1 ;;
+            -C) c_mark=${2-}; (($# > 1)) && shift ;;
+            -c) c_text=${2-}; (($# > 1)) && shift ;;
+            -*) if [[ $1 =~ ^-[0-9]+$ ]]; then indent=$((10#${1#-})); else words+=("$1"); fi ;;
+            *)  words+=("$1") ;;
+        esac
+        shift
+    done
+
+    local text="${words[*]}" ms= ts= pad= mark= lead=
+    text=${text//\\n/$'\n'}
+    while [[ $text == $'\n'* ]]; do
+        text=${text#$'\n'}
+        lead+=$'\n'
+    done
+    if [[ -z $kind ]]; then
+        case $text in
+            '=='*) kind=head; text=${text#==}; mark='◆' ;;
+            '*'*)  kind=sect; text=${text#\*}; mark='➤' ;;
+            '!'*)  kind=warn; text=${text#!};  mark='⚠' ;;
+            '#'*)  kind=info; text=${text#\#}; mark='⚑' ;;
+            '='*)  kind=same; text=${text#=};  mark='=' ;;
+            *)     kind=item ;;
+        esac
+        [[ $kind == item ]] || text=${text# }
+    fi
+    case $kind in
+        head) ms=$C_HEAD ts=$C_HEAD_T ;;
+        info) ms=$C_INFO ts=$C_INFO_T ;;
+        same) ms=$C_SAME ts=$C_SAME_T ;;
+        sect) ms=$C_SECT ts=$C_SECT_T ;;
+        warn) ms=$C_WARN ts=$C_WARN_T ;;
+        *)    kind=item; ts=$C_SAME_T ;;
+    esac
+    if [[ -n $C_OFF ]]; then
+        [[ $c_mark =~ ^[0-9]+(;[0-9]+)*$ ]] && printf -v ms '\e[%sm' "$c_mark"
+        [[ $c_text =~ ^[0-9]+(;[0-9]+)*$ ]] && printf -v ts '\e[%sm' "$c_text"
+    fi
+
+    if [[ -z $indent ]]; then
+        indent=3
+        [[ $kind == head ]] && indent=0
+    fi
+    printf -v pad '%*s' "$indent" ''
+
+    local glyph=
+    [[ -n $mark ]] && glyph="${ms}${mark}${C_OFF} "
+    [[ -n $lead ]] && printf '%s' "$lead" >&2
+
+    if [[ $kind == head ]]; then
+        _nl
+    else
+        ((join)) || _nl
+    fi
+    printf '%s%s%s%s%s\n' "$pad" "$glyph" "$ts" "$text" "$C_OFF" >&2
+    [[ $kind == head || $kind == info ]] && printf '\n' >&2
+    if [[ $kind == head ]]; then
+        NL=1
+        return 0
+    fi
+    NL=0
+}
+
+CHANGES=0
+FAIL=
+MANUAL_TIPS=0
+
+# _show <mark style> <mark> <text style> <text>
+_show() {
+    local ms=$1 mark=$2 ts=$3 text=$4 width n first=1 line
+    width=${COLUMNS:-0}
+    ((width)) || width=$(tput cols 2>/dev/null) || width=100
+    n=$((width - 8)); ((n > 30)) || n=30
+    while IFS= read -r line; do
+        line=${line% }
+        if ((first)); then
+            printf '   %s%s%s %s%s%s\n' "$ms" "$mark" "$C_OFF" "$ts" "$line" "$C_OFF" >&2
+            first=0
+        else
+            printf '     %s%s%s\n' "$ts" "$line" "$C_OFF" >&2
+        fi
+    done < <(printf '%s\n' "$text" | fold -s -w "$n")
+}
+
+_did() {
+    local join=0
+    if [[ ${1:-} == -j ]]; then join=1; shift; fi
+    CHANGES=$((CHANGES + 1))
+    if ((!join)); then _nl; fi
+    _show "$C_CODE" '$' "$C_CODE_T" "$*"
+    NL=0
+}
+
+_plan() {
+    local join=0
+    if [[ ${1:-} == -j ]]; then join=1; shift; fi
+    CHANGES=$((CHANGES + 1))
+    if ((!join)); then _nl; fi
+    _show "$C_PLAN" '-' "$C_PLAN_T" "$*"
+    NL=0
+}
+
+# v [-q] [-j] CMD [ARG...]  print and run a command
+# v [-q] [-j] "STEP TEXT"   a one-argument step label: prints it and returns false
+#                      in dry-run, so `if v "patch $cabal"; then ...; fi`
+#                      runs its body only for real.
+#   -q  print nothing (gate only)   -j  join the previous block
+v() {
+    local quiet=0 join=0
+    while (($#)); do
+        case $1 in
+            -q) quiet=1; shift ;;
+            -j) join=1; shift ;;
+            *)  break ;;
+        esac
+    done
+    local c="$*" label=0
+    if (($# == 1)) && [[ $c == *" "* ]]; then label=1; fi
+
+    if $DRY_RUN; then
+        if ((!quiet)); then
+            if ((join)); then _plan -j "$c"; else _plan "$c"; fi
+        fi
+        [[ -t 0 ]] || cat >/dev/null
+        if ((label)); then return 1; fi
+        return 0
+    fi
+
+    if ((!quiet)); then
+        if ((join)); then _did -j "$c"; else _did "$c"; fi
+    fi
+    if ((label)); then return 0; fi
+    "$@" || { FAIL=1; say "! $c failed"; exit 1; }
+}
+
+try() {
+    local join=0
+    while (($#)); do
+        case $1 in
+            -j) join=1; shift ;;
+            *)  break ;;
+        esac
+    done
+    local c="$*"
+    if $DRY_RUN; then
+        if ((join)); then _plan -j "$c"; else _plan "$c"; fi
+        [[ -t 0 ]] || cat >/dev/null
+        return 0
+    fi
+    if ((join)); then _did -j "$c"; else _did "$c"; fi
+    "$@" || say "! $c failed (ignored)"
+}
+
+abort()   { say "! $*"; FAIL=1; exit 1; }
+has()     { command -v "$1" >/dev/null 2>&1; }
+missing() { local p; for p; do pacman -Q "$p" >/dev/null 2>&1 || printf '%s ' "$p"; done; }
+
+# ---------------------------------------------------------------- registry
+
+declare -A M_DESC=() M_CAT=() M_WHY=() M_NUM=()
+M_ORDER=()
+TOTAL=0
+FAILED=()
+
+defmod() {
+    local id=$1 desc=$2 cat=default
+    shift 2
+    while (($#)); do
+        case $1 in
+            -c) cat=${2:?-c needs a category}; shift 2 ;;
+            *)  say "! defmod $id: unknown option $1"; exit 2 ;;
+        esac
+    done
+    [[ -n ${M_DESC[$id]:-} ]] && { say "! defmod: duplicate module $id"; exit 2; }
+    M_ORDER+=("$id")
+    M_DESC[$id]=$desc
+    M_CAT[$id]=$cat
+}
+
+is_active() { [[ -z ${M_WHY[$1]:-} ]]; }
+is_sub()    { local id; for id in "${M_ORDER[@]}"; do [[ $1 == "${id}_"* || $1 == "${id}-"* ]] && return 0; done; return 1; }
+
+build_plan() {
+    local id n=0
+    for id in "${M_ORDER[@]}"; do
+        M_WHY[$id]=
+        if declare -F "m_${id}_when" >/dev/null; then
+            M_WHY[$id]=$("m_${id}_when" 2>/dev/null || true)
+        fi
+    done
+    M_NUM=()
+    for id in "${M_ORDER[@]}"; do
+        is_active "$id" || continue
+        n=$((n + 1)); M_NUM[$id]=$n
+    done
+}
+
+run_module() {
+    local id=$1 f=$2 ch fl
+    (   CHANGES=0; FAIL=
+        set +e
+        set -E
+        trap "printf '%s %s' \"\$CHANGES\" \"\${FAIL:-}\" >'$f'" EXIT
+        trap 'FAIL=1; say "! unexpected failure: $BASH_COMMAND"; exit 1' ERR
+        "m_$id"
+    )
+    read -r ch fl <"$f" || true
+    rm -f "$f"
+    TOTAL=$((TOTAL + ${ch:-0}))
+    [[ -z ${fl:-} ]]
+}
+
+# ---------------------------------------------------------------- modules
+
+defmod pkg 'pacman, yay and basic packages' -c default
+m_pkg() {
+    if [[ ! -s /etc/pacman.d/gnupg/pubring.gpg ]]; then
+        v sudo pacman-key --init
+        v sudo pacman-key --populate archlinux
+    fi
+
+    if [[ "$(wc -l < /etc/pacman.d/mirrorlist)" -gt 5 ]]; then
+        v sudo tee /etc/pacman.d/mirrorlist >/dev/null <<'EOF'
+Server = https://mirrors.ustc.edu.cn/archlinux/$repo/os/$arch
+Server = https://mirrors.tuna.tsinghua.edu.cn/archlinux/$repo/os/$arch
+Server = https://mirrors.aliyun.com/archlinux/$repo/os/$arch
+Server = http://mirrors.163.com/archlinux/$repo/os/$arch
+EOF
+    else
+        say "= mirrorlist file already optimized"
+    fi
+
+    if ! grep -qx '\[archlinuxcn\]' /etc/pacman.conf; then
+        v sudo tee -a /etc/pacman.conf >/dev/null <<'EOF'
+
+[archlinuxcn]
+SigLevel = Optional TrustAll
+Server = https://mirrors.aliyun.com/archlinuxcn/$arch
+EOF
+        v sudo pacman -Sy --noconfirm
+        v sudo pacman -S --needed --noconfirm archlinuxcn-keyring
+    else
+        say '= archlinuxcn already settled'
+    fi
+
+    if ! grep -qx '\[multilib\]' /etc/pacman.conf; then
+        v sudo tee -a /etc/pacman.conf >/dev/null <<'EOF'
+
+[multilib]
+Include = /etc/pacman.d/mirrorlist
+EOF
+        v sudo pacman -Sy --noconfirm
+    else
+        say '= multilib already settled'
+    fi
+
+    if ! grep -qx 'ParallelDownloads = 9' /etc/pacman.conf; then
+        v sudo sed -i 's/^#\?ParallelDownloads.*/ParallelDownloads = 9/' /etc/pacman.conf;
+    else
+        say '= ParallelDownloads = 9'
+    fi
+
+    if ! grep -qx 'Color' /etc/pacman.conf; then
+        v sudo sed -i 's/^#Color/Color/' /etc/pacman.conf;
+    else
+        say '= Color already settled'
+    fi
+
+    v sudo pacman -Syu --needed --noconfirm yay base-devel openssh  git curl wget rsync emacs
+}
+
+defmod cust 'basic customs' -c default
+m_cust() {
+    if [[ "$(hostnamectl --static)" != "$PCNAME" ]]; then
+        v sudo hostnamectl set-hostname "$PCNAME"
+    else
+        say "= Hostname is already $PCNAME"
+    fi
+
+
+    if ! grep -qE "^127\.0\.1\.1[[:space:]]+$PCNAME\$" /etc/hosts 2>/dev/null; then
+        printf '127.0.1.1\t%s\n' "$PCNAME" | v sudo tee -a /etc/hosts >/dev/null
+    else
+        say "= 127.0.1.1 $PCNAME is already in /etc/hosts"
+    fi
+
+
+    local tz='Asia/Shanghai'
+    if [[ "$(timedatectl show -P Timezone)" != $tz ]]; then
+        v sudo timedatectl set-timezone $tz
+        v sudo timedatectl set-ntp true
+    else
+        say "= Timezone is already $tz"
+    fi
+
+
+    local l need=0
+    for l in en_US.UTF-8 zh_CN.UTF-8; do
+        if ! grep -qE "^${l}[[:space:]]" /etc/locale.gen; then
+            v sudo sed -i "s/^#${l//./\\.}/$l/" /etc/locale.gen
+            need=1
+        else
+            say "= locale $l already enabled"
+        fi
+    done
+    ((need)) && v sudo locale-gen
+
+    if ! localectl status 2>/dev/null | grep -q 'LANG=en_US.UTF-8'; then
+        v sudo localectl set-locale LANG=en_US.UTF-8;
+    else
+        say '= LANG=en_US.UTF-8 already settled'
+    fi
+
+
+    if ! systemctl is-enabled --quiet NetworkManager; then
+        v sudo systemctl enable --now NetworkManager;
+    else
+        say "= service NetworkManager already enabled"
+    fi
+
+    local miss
+    miss=$(missing nss-mdns wireless-regdb)
+    if [[ -n $miss ]]; then
+        v sudo pacman -S --needed --noconfirm $miss
+    else
+        say "= nss-mdns and wireless-regdb already installed"
+    fi
+
+    if ! systemctl is-enabled --quiet avahi-daemon 2>/dev/null; then
+        v sudo systemctl enable --now avahi-daemon
+    else
+        say "= service avahi-daemon already enabled"
+    fi
+}
+
+defmod repo 'clone some private repositories' -c default
+m_repo() {
+    if [[ ! -d $HOME/.ssh ]]; then
+        v install -d -m 700 "$HOME/.ssh"
+    fi
+    if [[ -f $HOME/.ssh/config ]] && [[ $(stat -c %a "$HOME/.ssh/config") != 600 ]]; then
+        v chmod 600 "$HOME/.ssh/config"
+    fi
+    if [[ -f $HOME/.ssh/id_rsa || -f $HOME/.ssh/id_ed25519 ]]; then
+        say '= ssh keys is already exists'
+    else
+        say '! no ssh keys found, gen with ssh-keygen or put manully'
+        exit 1
+    fi
+
+
+    if ! git config --global --get user.name >/dev/null 2>&1; then
+        v git config --global user.name lorniu
+        v git config --global user.email lorniu@gmail.com
+    else
+        say "= git.user is lorniu, git.email is lorniu@gmail.com"
+    fi
+
+
+    if [[ ! -d $HOME/.emacs.d/.git ]]; then
+        v git clone --recurse-submodules "$EMACS_REPO" "$HOME/.emacs.d"
+    else
+        say '= .emacs.d is already exists'
+    fi
+
+
+    if [[ ! -d $HOME/.notes.d/.git ]]; then
+        v git clone --recurse-submodules "$NOTES_REPO" "$HOME/.notes.d"
+    else
+        say '= .notes.d is already exists'
+    fi
+}
+
+defmod nix 'nix and home-manager' -c default
+m_nix() {
+    v sudo pacman -S --needed --noconfirm nix
+
+
+    if [[ ! -d /etc/nix ]]; then
+        v sudo install -d -m 755 /etc/nix
+    fi
+    if [[ ! -s /etc/nix/nix.conf ]]; then
+        v sudo tee /etc/nix/nix.conf >/dev/null <<'EOF'
+experimental-features = nix-command flakes
+trusted-users = root @wheel
+EOF
+    else
+        say '= /etc/nix/nix.conf is already exists'
+    fi
+
+
+    if ! systemctl is-enabled --quiet nix-daemon 2>/dev/null; then
+        v sudo systemctl enable --now nix-daemon
+    else
+        say '= service nix-daemon is already enabled'
+    fi
+}
+
+defmod xorg 'X server, drivers and X utilities (minimal)' -c default
+m_xorg() {
+    # Complete but minimal X, no desktop components needed.
+    #   xorg-server: pulls xorg-server-common, xkeyboard-config, xorg-xkbcomp, xorg-setxkbmap, xf86-input-libinput and mesa (libgl);
+    #   xorg-xinit: pulls xorg-xauth, xorg-xrdb and xorg-xmodmap;
+    #   adwaita-cursors: default-cursors (pulled by libxcursor) only ships an index.theme inheriting Adwaita;
+    #   xf86-input-synaptics: without the driver the touchpad InputClass fails to load.
+    say '* X server, input and cursor'
+    v sudo pacman -S --needed --noconfirm xorg-server xorg-xinit adwaita-cursors xf86-input-synaptics
+
+    # used by the shipped .xinitrc and xmonad.hs
+    say '* X utilities'
+    v sudo pacman -S --needed --noconfirm xorg-xrandr xorg-xset xorg-xrdb xorg-xmodmap xorg-xprop
+
+    # small diagnostics, drop this block if you never debug X
+    say '* X diagnostics'
+    v sudo pacman -S --needed --noconfirm xorg-xev xorg-xinput xorg-xkill xorg-xdpyinfo
+
+    # optional, uncomment as needed
+    # v sudo pacman -S --needed --noconfirm xf86-video-vesa   # modesetting refused a gpu
+    # v sudo pacman -S --needed --noconfirm xorg-fonts-misc   # legacy core fonts (12.7 MiB)
+    # v sudo pacman -S --needed --noconfirm xorg-xwayland     # X apps under niri
+    # v sudo pacman -S --needed --noconfirm xorg-server-xvfb  # headless X
+    # v sudo pacman -S --needed --noconfirm xf86-input-wacom  # pen and touchscreen
+    # v sudo pacman -S --needed --noconfirm xorg-xsetroot     # root colour with no WM
+}
+
+defmod fonts 'fonts and font cache' -c default
+m_fonts() {
+    say '* fonts'
+    v sudo pacman -S --needed --noconfirm \
+      noto-fonts noto-fonts-cjk noto-fonts-emoji \
+      adobe-source-han-sans-cn-fonts adobe-source-han-serif-cn-fonts \
+      ttf-nerd-fonts-symbols ttf-jetbrains-mono ttf-dejavu otf-unifont \
+      inter-font ttf-lxgw-wenkai-mono
+    v fc-cache -f
+}
+
+defmod rime 'fcitx5 and rime input method' -c default
+m_rime() {
+    say '* fcitx5 framework'
+    v sudo pacman -S --needed --noconfirm fcitx5 fcitx5-configtool fcitx5-gtk fcitx5-qt
+
+
+    say '* fcitx5-rime and skin'
+    v sudo pacman -S --needed --noconfirm fcitx5-rime fcitx5-material-color
+
+
+    local rimedir=$HOME/.local/share/fcitx5/rime
+    if [[ ! -e $rimedir/.git ]]; then
+        rm -rf $rimedir
+        v git clone https://github.com/iDvel/rime-ice.git $rimedir --depth 1
+    else
+        v git -C $rimedir pull --depth 1
+    fi
+
+
+    if ! grep -q fcitx /etc/environment; then
+        v sudo tee -a /etc/environment >/dev/null <<EOF
+
+GTK_IM_MODULE=fcitx
+QT_IM_MODULE=fcitx
+XMODIFIERS=@im=fcitx
+EOF
+    else
+        say "= /etc/environment is already settle"
+    fi
+
+
+    if [[ ! -e $rimedir/default.custom.yaml ]]; then
+        say "! start emacs and invoke M-x ime/guide-rime-installation for more"
+    else
+        say "= rime.custom.yaml and others are already generated"
+        say "= see M-x ime/guide-rime-installation for more" -j
+    fi
+}
+
+defmod xfce4 'xfce core and xephyr' -c gui
+m_xfce4() {
+    # the xfce4 group, pinned: elementary-icon-theme is a hard dependency of
+    # xfce4-settings and needs no listing; thunar-volman only acts once
+    # gvfs/udisks2 are installed (see the optional block below).
+    local miss
+
+    if [[ -n $(missing xorg-server) ]]; then
+        say '! xorg-server missing, the X11 session needs the xorg module'
+    fi
+
+    miss=$(missing xfce4-session xfwm4 xfce4-panel xfce4-settings xfconf \
+        xfdesktop exo garcon thunar thunar-volman tumbler xfce4-terminal \
+        xfce4-appfinder xfce4-power-manager xorg-server-xephyr)
+    if [[ -n $miss ]]; then
+        say -h 'xfce core'
+        v sudo pacman -S --needed --noconfirm $miss
+    fi
+
+    # optional, uncomment as needed; never install xfce4-goodies wholesale
+    # (36 packages, 26 MiB, mostly panel plugins)
+    # v sudo pacman -S --needed --noconfirm xfce4-notifyd             # 1 MiB, notifications
+    # v sudo pacman -S --needed --noconfirm gvfs                      # +55 MiB: trash, auto-mount, udisks2
+    # v sudo pacman -S --needed --noconfirm gvfs-smb gvfs-mtp
+    # v sudo pacman -S --needed --noconfirm xfce4-screenshooter xfce4-taskmanager
+}
+
+defmod xmonad 'haskell and xmonad' -c gui
+m_xmonad() {
+    local ghc_ver
+    local GH=$HOME/.ghcup PRF=$HOME/.notes.d/share/nix-etc/profile
+
+    if [[ ! -e $GH/bin/ghcup ]]; then
+        v sudo pacman -S --needed --noconfirm --quiet ghcup-hs-bin
+        # curl --proto '=https' --tlsv1.2 -sSf https://get-ghcup.haskell.org | sh
+    fi
+    say "> ghcup-hs-bin is installed by pacman" -j
+    say "> DO NOT UPGRADE IT WITH 'ghcup upgrade', use pacman -Syu" -j
+
+
+    if ! grep -q 'export CABAL_DIR' "$PRF" 2>/dev/null; then
+        v sudo tee -a "$PRF" >/dev/null <<'EOF'
+
+# Haskell
+if [[ -d $HOME/.ghcup ]]; then
+    export CABAL_DIR="$HOME/.ghcup/cabal"
+    export GHC_ENVIRONMENT="$HOME/.ghcup/envs/default"
+    conpath $HOME/.ghcup/bin $HOME/.ghcup/cabal/bin
+fi
+EOF
+        v -j source "$PRF"
+    else
+        say "= cabal and ghc configs are already in $PRF"
+    fi
+
+
+    if [[ ! -e "$GH/bin/cabal" ]]; then
+        v ghcup install cabal recommended --set
+    else
+        say "= cabal is already installed"
+    fi
+
+
+    v mkdir -p "$GH/envs"
+    v -j touch "$GH/envs/default"
+
+
+    local cabal=$GH/cabal/config tmp="/tmp/cabal-config-script"
+    if [[ ! -e $cabal ]]; then
+        v cabal user-config update;
+    fi
+    if v "patch $cabal"; then
+        awk -v home="$HOME" '
+BEGIN {
+  MIRROR = "\nrepository mirrors.ustc.edu.cn\n  url: https://mirrors.ustc.edu.cn/hackage/\n  secure: True"
+  MIRROR_RE = "^repository +mirrors\\.ustc\\.edu\\.cn"
+}
+NR == FNR {
+  if ($0 ~ MIRROR_RE) mirror_done = 1
+  next
+}
+/^repository +hackage\.haskell\.org/ {
+  in_haskell_block = 1
+  print "-- " $0
+  next
+}
+in_haskell_block {
+  if ($0 ~ /^ /) { print "-- " $0; next }
+  in_haskell_block = 0
+  if (!mirror_done) { print MIRROR; mirror_done = 1 }
+}
+/^ *(-- *)?symlink-bindir:/ {
+  if (!s++) print "symlink-bindir: " home "/.ghcup/bin"
+  next
+}
+/^ *(-- *)?package-env:/ {
+  if (!p++) print "package-env: " home "/.ghcup/envs/default"
+  next
+}
+{ print }
+END {
+  if (!mirror_done) print MIRROR
+}' "$cabal" "$cabal" >"$tmp"
+        mv "$tmp" "$cabal"
+    fi
+    v -j cabal update
+
+
+    if [[ ! -e $GH/bin/ghc ]]; then
+        v ghcup install ghc recommended --set
+    fi
+
+    ghc_ver=$(readlink -f "$GH/bin/ghc" 2>/dev/null | awk -F/ '{print $(NF-2)}')
+    say "* current ghc is $ghc_ver!"
+
+
+    if [[ ! -e $GH/bin/haskell-language-server-wrapper ]]; then
+        v ghcup install hls recommended --set
+    else
+        say "= hls is already installed"
+    fi
+
+    m_xmonad-clean
+
+    if [[ ! -e $HOME/.config/xmonad ]]; then
+        v ln -s "$HOME/.notes.d/share/xmonad" "$HOME/.config/xmonad"
+    fi
+
+    if [[ ! -e $GH/cabal/bin/xmonad ]]; then
+        v cabal install --lib data-default dbus cairo pango xmonad xmonad-contrib
+        v cabal install xmonad
+    else
+        say "= xmonad is installed ($GH/cabal/bin/xmonad)"
+    fi
+
+    v sudo pacman -S --needed --noconfirm \
+      rofi alacritty nautilus feh picom \
+      dunst xss-lock slock flameshot \
+      btop xdotool brightnessctl xcolor arandr blueman
+
+    v yay -S --needed --noconfirm unclutter-xfixes-git
+
+    v xmonad --recompile
+}
+m_xmonad-clean() {
+    local ghc_ver
+    local GH=$HOME/.ghcup
+
+    ghc_ver=$(readlink -f "$GH/bin/ghc" 2>/dev/null | awk -F/ '{print $(NF-2)}')
+    [[ -n ${ghc_ver:-} ]] || { say '= no default ghc, skip'; return 0; }
+
+    say "* clean HLS except $ghc_ver"
+    try find "$GH/hls" -maxdepth 6 -type d -path '*/haskell-language-server-*/lib/*' ! -name "$ghc_ver" -prune -exec rm -rf -- {} +
+    try -j find "$GH/bin" "$GH/hls" \( -type f -o -type l \) -name 'haskell-language-server-*' ! -name '*wrapper*' ! -name "*${ghc_ver}" ! -name "*${ghc_ver}~*" -delete
+
+    say '* clean GHC docs and profiling static libs'
+    try find "$GH/ghc" -path '*/share/doc' -prune -exec rm -rf -- {} +
+    try -j find "$GH/ghc" -name '*_p.a' -delete
+}
+
+defmod edge 'edge: install and config' -c gui
+m_edge() {
+    v yay -S --needed --noconfirm microsoft-edge-stable-bin
+}
+
+defmod cfg 'deploy /etc and ~/.config from .notes.d' -c cfg
+m_cfg() {
+    local notes=$HOME/.notes.d/share d
+    [[ -d $notes ]] || abort 'missing .notes.d; run the repo module first'
+
+    say -h '/etc'
+    for d in nix-sysctl nix-udev nix-xorg nix-systemd; do
+        [[ -f $notes/$d/update ]] || { say "! $d/update not found"; continue; }
+        v sudo env -C "$notes/$d" ./update
+    done
+    [[ -d /etc/samba ]] || v sudo install -d /etc/samba
+    v sudo ln -sfn "$notes/nix-etc/profile" /etc/profile
+    v sudo ln -sfn "$notes/nix-etc/bashrc" /etc/bash.bashrc
+    v sudo ln -sfn "$notes/nix-etc/nix.conf" /etc/nix/nix.conf
+    v sudo ln -sfn "$notes/nix-etc/smb.conf" /etc/samba/smb.conf
+
+    say -h 'systemd'
+    [[ -d /etc/systemd/journald.conf.d ]] || \
+        v sudo install -d /etc/systemd/journald.conf.d /etc/systemd/logind.conf.d /etc/systemd/sleep.conf.d
+    if grep -qx 'SystemMaxUse=300M' /etc/systemd/journald.conf.d/99-size.conf 2>/dev/null; then
+        say '= journald configured'
+    else
+        v sudo tee /etc/systemd/journald.conf.d/99-size.conf >/dev/null <<'EOF'
+[Journal]
+SystemMaxUse=300M
+MaxRetentionSec=3month
+EOF
+        v sudo systemctl restart systemd-journald
+    fi
+    if grep -qx 'HandleLidSwitch=suspend-then-hibernate' /etc/systemd/logind.conf.d/99-power.conf 2>/dev/null; then
+        say '= logind configured'
+    else
+        v sudo tee /etc/systemd/logind.conf.d/99-power.conf >/dev/null <<'EOF'
+[Login]
+HandlePowerKey=hibernate
+HandlePowerKeyLongPress=poweroff
+HandleLidSwitch=suspend-then-hibernate
+HandleLidSwitchExternalPower=lock
+HandleLidSwitchDocked=ignore
+EOF
+        say '= logind config takes effect next login'
+    fi
+    if grep -qx 'HibernateDelaySec=120min' /etc/systemd/sleep.conf.d/99-hibernate.conf 2>/dev/null; then
+        say '= sleep configured'
+    else
+        v sudo tee /etc/systemd/sleep.conf.d/99-hibernate.conf >/dev/null <<'EOF'
+[Sleep]
+AllowSuspend=yes
+AllowHibernation=yes
+AllowSuspendThenHibernate=yes
+AllowHybridSleep=no
+SuspendEstimationSec=30min
+HibernateDelaySec=120min
+EOF
+    fi
+
+    say -h '~/.config'
+    v env -C "$notes/nix-cfg" ./update
+
+    say -h 'home-manager'
+    if [[ -f $HOME/.config/home-manager/flake.nix ]] && has home-manager; then
+        v home-manager switch --flake "$HOME/.config/home-manager#$(id -un)"
+    else
+        say '! home-manager config not in .notes.d, restore manually'
+    fi
+}
+
+defmod apps 'common packages (uncomment blocks as needed)' -c app
+m_apps() {
+    local miss
+
+    miss=$(missing bash-completion man-db vim git-lfs rsync aria2 unzip zip 7zip unarchiver \
+        pv tree ncdu duf fastfetch tldr fd fzf ripgrep jq inotify-tools btop lsof ps_mem \
+        pacman-contrib expac)
+    if [[ -n $miss ]]; then
+        say -h cli
+        v sudo pacman -S --needed --noconfirm $miss
+    fi
+
+    miss=$(missing mpv gst-libav gst-plugins-bad gst-plugins-ugly pipewire-alsa \
+        pipewire-jack pipewire-pulse wireplumber pavucontrol qpwgraph alsa-utils \
+        ffmpeg-audio-thumbnailer imagemagick)
+    if [[ -n $miss ]]; then
+        say -h media
+        v sudo pacman -S --needed --noconfirm $miss
+    fi
+
+    miss=$(missing nautilus gvfs-smb evince sushi wmctrl xdotool xclip jgmenu scrot)
+    if [[ -n $miss ]]; then
+        say -h desktop
+        v sudo pacman -S --needed --noconfirm $miss
+    fi
+
+    miss=$(missing gcc gdb lld make autoconf automake libtool pkgconf bison flex \
+        python-pip python-debugpy ruby roswell jre-openjdk tree-sitter)
+    if [[ -n $miss ]]; then
+        say -h dev
+        v sudo pacman -S --needed --noconfirm $miss
+    fi
+
+    miss=$(missing gimp calibre calibre-plugin-dedrm calibre-plugin-goodreads \
+        sqlitebrowser wireshark-qt localsend)
+    if [[ -n $miss ]]; then
+        say -h app
+        v sudo pacman -S --needed --noconfirm $miss
+    fi
+
+    miss=$(missing xmind)
+    if [[ -n $miss ]]; then
+        say -h aur
+        try yay -S --needed --noconfirm $miss
+    fi
+
+    # optional, uncomment as needed
+    # v sudo pacman -S --needed --noconfirm nginx nfs-utils bind dnsmasq hostapd postgresql
+    # v sudo pacman -S --needed --noconfirm qemu-desktop quickemu edk2-ovmf swtpm
+    # v sudo pacman -S --needed --noconfirm android-tools mtools apfsprogs-git dmg2img cdrtools ccd2iso fatresize squashfs-tools ddrescue
+    # v sudo pacman -S --needed --noconfirm tlp thermald powertop dmidecode lshw gparted exfatprogs ntfs-3g hfsprogs msr-tools
+    # v yay -S --needed --noconfirm blender-bin baidunetdisk-bin wechat-universal-bwrap linuxqq
+    # v yay -S --needed --noconfirm dsh-desktop-linux-bin ttf-harmonyos-sans hhpc-git iat jmtpfs
+    # v yay -S --needed --noconfirm python-edge-tts skyscraper-git propertree-git czkawka-gui-bin
+    # v yay -S --needed --noconfirm uefi-firmware-parser-git amazon-fonts
+}
+
+defmod services 'samba, cups, proxy and power' -c app
+m_services() {
+    local miss
+
+    say -h samba
+    miss=$(missing samba wsdd)
+    [[ -n $miss ]] && v sudo pacman -S --needed --noconfirm $miss
+    [[ -d /var/lib/samba/usershares ]] || v sudo install -d /var/lib/samba/usershares
+    if systemctl is-enabled --quiet smb 2>/dev/null; then say '= smb enabled'
+    else v sudo systemctl enable --now smb; fi
+    if systemctl is-enabled --quiet wsdd 2>/dev/null; then say '= wsdd enabled'
+    else v sudo systemctl enable --now wsdd; fi
+
+    say -h cups
+    miss=$(missing cups cups-pdf)
+    [[ -n $miss ]] && v sudo pacman -S --needed --noconfirm $miss
+    if systemctl is-enabled --quiet cups.socket 2>/dev/null; then say '= cups.socket enabled'
+    else v sudo systemctl enable --now cups.socket; fi
+    say '! add printers manually at http://localhost:631'
+
+    say -h proxy
+    miss=$(missing clash-verge-rev)
+    [[ -n $miss ]] && v sudo pacman -S --needed --noconfirm $miss
+    if systemctl is-enabled --quiet clash-verge-service 2>/dev/null; then say '= clash-verge-service enabled'
+    else v sudo systemctl enable --now clash-verge-service; fi
+
+    say -h power
+    miss=$(missing tlp thermald)
+    [[ -n $miss ]] && v sudo pacman -S --needed --noconfirm $miss
+    if systemctl is-enabled --quiet tlp 2>/dev/null; then say '= tlp enabled'
+    else v sudo systemctl enable --now tlp; fi
+    if systemctl is-enabled --quiet thermald 2>/dev/null; then say '= thermald enabled'
+    else v sudo systemctl enable --now thermald; fi
+}
+
+defmod clean 'cache cleanup' -c misc
+m_clean() {
+    has paccache && try sudo paccache -rk3
+    try sudo journalctl --vacuum-time=7d
+    has yay  && try yay -Sc --noconfirm
+    has npm  && try npm cache clean --force
+    has pip  && try pip cache purge
+    has pnpm && try pnpm store prune
+    if [[ -d $HOME/.cache ]]; then
+        try find "$HOME/.cache" -mindepth 1 -maxdepth 1 -atime +14 -delete
+    fi
+}
+
+# ---------------------------------------------------------------- checks
+
+check_modules() {
+    local id fn base missing=()
+    for id in "${M_ORDER[@]}"; do
+        declare -F "m_$id" >/dev/null || missing+=("m_$id")
+    done
+    if ((${#missing[@]})); then
+        say "! missing module functions: ${missing[*]}"; exit 2
+    fi
+    while read -r fn; do
+        case $fn in m_*) ;; *) continue ;; esac
+        base=${fn#m_}; base=${base%_when}
+        [[ -n ${M_DESC[$base]:-} ]] && continue
+        is_sub "$base" || { say "! $fn has no defmod and is not a sub-action"; exit 2; }
+    done < <(declare -F | awk '{print $NF}')
+}
+
+# ---------------------------------------------------------------- menu
+
+show_list() {
+    local cat id any
+    say -h "$(uname -srm) / $PCNAME"
+    for cat in default app gui misc; do
+        any=0
+        for id in "${M_ORDER[@]}"; do [[ ${M_CAT[$id]} == "$cat" ]] && { any=1; break; }; done
+        ((any)) || continue
+        say -h "$cat"
+        for id in "${M_ORDER[@]}"; do
+            [[ ${M_CAT[$id]} == "$cat" ]] || continue
+            if is_active "$id"; then
+                printf '  %2d) %s%-9s%s %s\n' "${M_NUM[$id]}" "$C_ID" "$id" "$C_OFF" "${M_DESC[$id]}" >&2
+            else
+                printf '   -) %s%-9s%s %s [%s]\n' "$C_ID" "$id" "$C_OFF" "${M_DESC[$id]}" "${M_WHY[$id]}" >&2
+            fi
+        done
+        NL=0
+    done
+    _nl
+    say "config: $CONF_FILE"
+}
+
+show_help() {
+    cat >&2 <<EOF
+
+arch-post-inst.sh [module|category ...] [-d] [-h]
+
+  default   pkg cust repo nix xorg fonts ime xfce xmonad edge cfg
+  app       apps services
+  misc      clean
+  all       default + app (excludes gui/misc)
+  -d, --dry-run    print the plan, change nothing
+  -n, --hostname   hostname (default svarch)
+  -h, --help       this help
+
+  config: $CONF_FILE
+
+EOF
+}
+
+resolve_selection() {
+    local picked=() tok t id hit toks bad=0
+    local -A seen=()
+    for tok in "$@"; do
+        IFS=',; ' read -ra toks <<<"$tok"
+        for t in "${toks[@]}"; do
+            [[ -z $t ]] && continue
+            if [[ $t == all ]]; then
+                for id in "${M_ORDER[@]}"; do
+                    case ${M_CAT[$id]} in gui|misc) continue ;; esac
+                    is_active "$id" && picked+=("$id")
+                done
+            elif [[ $t =~ ^[0-9]+$ ]]; then
+                hit=
+                for id in "${M_ORDER[@]}"; do
+                    [[ ${M_NUM[$id]:-} == "$t" ]] && { hit=$id; break; }
+                done
+                if [[ -n $hit ]]; then
+                    picked+=("$hit")
+                else
+                    say "! no module numbered $t"; bad=1
+                fi
+            elif [[ -n ${M_DESC[$t]:-} ]]; then
+                if is_active "$t"; then picked+=("$t"); else say "skip $t: ${M_WHY[$t]}"; fi
+            elif is_sub "$t"; then
+                picked+=("$t")
+            else
+                hit=
+                for id in "${M_ORDER[@]}"; do
+                    [[ ${M_CAT[$id]} == "$t" ]] || continue
+                    hit=1
+                    is_active "$id" && picked+=("$id")
+                done
+                [[ -n $hit ]] || { say "! unknown module or category: $t"; bad=1; }
+            fi
+        done
+    done
+    if ((bad)); then return 1; fi
+
+    for id in "${M_ORDER[@]}"; do
+        for t in "${picked[@]}"; do
+            [[ $t == "$id" ]] && { printf '%s\n' "$id"; break; }
+        done
+    done
+    for t in "${picked[@]}"; do
+        [[ -n ${M_DESC[$t]:-} || -n ${seen[$t]:-} ]] && continue
+        seen[$t]=1
+        printf '%s\n' "$t"
+    done
+}
+
+summary() {
+    _nl
+    if ((${#FAILED[@]})); then
+        say "! failed: ${FAILED[*]}"
+        say 'rerun these modules after fixing'
+        return 1
+    fi
+    if ((TOTAL)); then
+        if $DRY_RUN; then
+            say -0 "# planned $TOTAL changes"
+        else
+            say -0 "# done, $TOTAL changes"
+        fi
+    else
+        say -0 "# nothing to change"
+    fi
+    $DRY_RUN && return 0
+    if ((MANUAL_TIPS)); then
+        cat >&2 <<'EOF'
+- reboot, then start x into xmonad
+- import the rime schema; fill in the clash-verge subscription
+- sign in to edge / emacs; add printers at http://localhost:631
+
+EOF
+    fi
+}
+
+main() {
+    parse_args "$@"
+    check_modules
+    build_plan
+
+    if $HELP || [[ ${ARGS[*]:-} == h || ${ARGS[*]:-} == help || ${ARGS[*]:-} == '?' ]]; then
+        show_help; show_list; return 0
+    fi
+
+    local sel=() pick toks t want out
+    if ((${#ARGS[@]})); then
+        if ! out=$(resolve_selection "${ARGS[@]}"); then
+            return 2
+        fi
+        if [[ -n $out ]]; then mapfile -t sel <<<"$out"; fi
+        if ((${#sel[@]} == 0)); then say 'no matching modules'; return 0; fi
+    else
+        while ((${#sel[@]} == 0)); do
+            show_list
+            printf '\nmodules (number/name/category, or all; d = dry-run, h = help): ' >&2
+            read -r pick || { printf '\n' >&2; return 0; }
+            IFS=',; ' read -ra toks <<<"$pick"
+            want=()
+            for t in "${toks[@]}"; do
+                case $t in
+                    q|quit) return 0 ;;
+                    h|help|'?') show_help; continue 2 ;;
+                    d|dry) DRY_RUN=true ;;
+                    *) want+=("$t") ;;
+                esac
+            done
+            ((${#want[@]})) || want=(default)
+            mapfile -t sel < <(resolve_selection "${want[@]}")
+        done
+    fi
+
+    save_config
+
+    $DRY_RUN && say '= dry-run, nothing will change'
+
+    local id i=0 n=${#sel[@]} f st
+    for id in "${sel[@]}"; do
+        i=$((i + 1))
+        if [[ -n ${M_DESC[$id]:-} ]]; then
+            MANUAL_TIPS=1
+        fi
+        if ((n > 1)); then
+            say "\n== ($i/$n) ${M_DESC[$id]:-$id (hidden)}"
+        else
+            say "\n== ${M_DESC[$id]:-$id (hidden)}"
+        fi
+        f=$(mktemp)
+        set +e
+        run_module "$id" "$f"
+        st=$?
+        set -e
+        if ((st != 0)); then
+            FAILED+=("$id"); say "! module $id failed, continuing"
+        fi
+        NL=0
+    done
+
+    summary
+}
+
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+    main "$@"
+fi
