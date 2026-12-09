@@ -1632,6 +1632,270 @@ defmod panasonic 'install Panasonic PC Settings Utility' -Cat app {
     if ($sys.Vendor -notlike 'Panasonic*') { "not a Panasonic machine ($($sys.Vendor) $($sys.Model))" }
 }
 
+defmod mihomo 'mihomo: portable install and config' -Cat net {
+    $dir  = "$AppDir\mihomo"
+    $exe  = Join-Path $dir 'mihomo.exe'
+    $conf = Join-Path $dir 'config.yaml'
+    $curl = Join-Path $env:SystemRoot 'System32\curl.exe'
+    $tar  = Join-Path $env:SystemRoot 'System32\tar.exe'
+    $arch = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'arm64' } else { 'amd64-compatible' }
+
+    if (Test-Path -LiteralPath $exe) {
+        Step "= mihomo already installed: $exe"
+    } else {
+        Step "install mihomo ($arch) -> $dir" {
+            $head = & $curl -sSI 'https://github.com/MetaCubeX/mihomo/releases/latest'
+            $tag  = ($head | Where-Object { $_ -match '^location:' } | Select-Object -First 1) `
+                        -replace '.*/tag/', '' -replace '\s', ''
+            if (-not $tag) { throw 'cannot resolve the latest mihomo release' }
+
+            $zip = Join-Path $env:TEMP "mihomo-$tag.zip"
+            New-Item $dir -ItemType Directory -Force | Out-Null
+            Invoke-Curl "https://github.com/MetaCubeX/mihomo/releases/download/$tag/mihomo-windows-$arch-$tag.zip" $zip -Name 'mihomo'
+            & $tar -xf $zip -C $dir
+            if ($LASTEXITCODE) { throw "extract failed ($LASTEXITCODE): $zip" }
+            Remove-Item $zip -Force -EA SilentlyContinue
+
+            $found = Get-ChildItem $dir -Filter 'mihomo*.exe' -EA 0 | Select-Object -First 1
+            if (-not $found) { throw "no mihomo exe under $dir after extraction" }
+            if ($found.FullName -ne $exe) { Move-Item $found.FullName $exe -Force }
+        }
+    }
+
+    Step 'geo data (GEOIP/GEOSITE rules need these)' {
+        $base = 'https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest'
+        foreach ($f in 'Country.mmdb', 'geosite.dat') {
+            $dst = Join-Path $dir $f
+            if (Test-Path -LiteralPath $dst) { Step "= $f already present"; continue }
+            Invoke-Curl "$base/$f" $dst -Name $f
+        }
+    }
+
+    if (Test-Path -LiteralPath $conf) {
+        Step "= config kept as is: $conf"
+    } else {
+        $sub = ''
+        if (-not $script:dry) {
+            $sub = (Read-Host 'mihomo subscription URL (blank = fill in later)').Trim()
+        }
+        if (-not $sub) { $sub = 'http://127.0.0.1:1/REPLACE-WITH-YOUR-SUBSCRIPTION' }
+
+        Step "write $conf" {
+            Write-Text $conf @"
+# mihomo baseline -- written by win-post-inst.ps1
+# subscription: replace proxy-providers.sub.url, then: mm reload
+mixed-port: 7890
+allow-lan: false
+mode: rule
+log-level: info
+ipv6: false
+unified-delay: true
+tcp-concurrent: true
+
+external-controller: 127.0.0.1:9090
+secret: ""
+
+profile:
+  store-selected: true
+  store-fake-ip: true
+
+proxy-providers:
+  sub:
+    type: http
+    url: "$sub"
+    interval: 3600
+    path: ./providers/sub.yaml
+    health-check:
+      enable: true
+      url: http://www.gstatic.com/generate_204
+      interval: 300
+
+dns:
+  enable: true
+  ipv6: false
+  listen: 0.0.0.0:1053
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.18.0.1/16
+  fake-ip-filter:
+    - '*.lan'
+    - '*.local'
+    - '+.msftconnecttest.com'
+    - '+.msftncsi.com'
+  default-nameserver: [223.5.5.5, 119.29.29.29]
+  nameserver: ['https://223.5.5.5/dns-query', 'https://doh.pub/dns-query']
+  proxy-server-nameserver: [223.5.5.5, 119.29.29.29]
+  nameserver-policy:
+    'geosite:cn': [223.5.5.5, 119.29.29.29]
+
+# TUN needs an elevated process; the logon task below runs it with /rl highest
+tun:
+  enable: true
+  stack: mixed
+  auto-route: true
+  auto-detect-interface: true
+  strict-route: false
+  dns-hijack: [any:53]
+
+# keep the habit from the v2ray setup: a port per policy
+listeners:
+  - { name: direct, type: mixed, port: 11181, listen: 127.0.0.1, proxy: DIRECT }
+  - { name: proxy,  type: mixed, port: 11182, listen: 127.0.0.1, proxy: PROXY }
+  - { name: rules,  type: mixed, port: 11183, listen: 127.0.0.1 }
+
+proxy-groups:
+  - name: PROXY
+    type: select
+    use: [sub]
+    proxies: [AUTO, DIRECT]
+  - name: AUTO
+    type: url-test
+    use: [sub]
+    url: http://www.gstatic.com/generate_204
+    interval: 300
+    tolerance: 100
+
+rules:
+  - GEOIP,LAN,DIRECT,no-resolve
+  - GEOIP,CN,DIRECT
+  - MATCH,PROXY
+"@
+        }
+    }
+
+    Step "write $(Join-Path $dir 'mm.ps1')" {
+        Write-Text (Join-Path $dir 'mm.ps1') @'
+# mm.ps1 -- mihomo control, no GUI needed
+param(
+    [Parameter(Position = 0)][string]$Cmd = 'status',
+    [Parameter(Position = 1, ValueFromRemainingArguments)][string[]]$Rest
+)
+$ErrorActionPreference = 'Stop'
+$api = 'http://127.0.0.1:9090'
+function Get-Api($p) { Invoke-RestMethod -Uri ($api + $p) -TimeoutSec 8 }
+function Send($m, $p, $b) {
+    $a = @{ Uri = ($api + $p); Method = $m; TimeoutSec = 8 }
+    if ($b) { $a.Body = ($b | ConvertTo-Json -Compress); $a.ContentType = 'application/json' }
+    Invoke-RestMethod @a
+}
+function Nodes {
+    (Get-Api '/proxies').proxies.PSObject.Properties |
+        Where-Object { $_.Value.type -notin 'Selector', 'URLTest', 'Fallback', 'Direct', 'Reject', 'Compatible', 'Pass', 'RejectDrop' } |
+        ForEach-Object { $_.Name }
+}
+switch ($Cmd) {
+    'status' {
+        $c = Get-Api '/configs'
+        'mode={0}  mixed-port={1}  tun={2}' -f $c.mode, $c.'mixed-port', $c.tun.enable
+        (Get-Api '/proxies').proxies.PSObject.Properties |
+            Where-Object { $_.Value.type -in 'Selector', 'URLTest', 'Fallback' } |
+            ForEach-Object { '  {0}: {1} [{2}]' -f $_.Name, $_.Value.now, $_.Value.type }
+    }
+    'list' { Nodes | ForEach-Object { '  ' + $_ } }
+    'use' {
+        if ($Rest.Count -lt 2) { throw 'usage: mm use <group> <node>' }
+        Send 'PUT' ('/proxies/' + [uri]::EscapeDataString($Rest[0])) @{ name = $Rest[1] } | Out-Null
+        "switched $($Rest[0]) -> $($Rest[1])"
+    }
+    'mode' {
+        if (-not $Rest) { throw 'usage: mm mode rule|global|direct' }
+        Send 'PATCH' '/configs' @{ mode = $Rest[0] } | Out-Null
+        "mode -> $($Rest[0])"
+    }
+    'test' {
+        $names = if ($Rest) { $Rest } else { @(Nodes) }
+        $u = [uri]::EscapeDataString('http://www.gstatic.com/generate_204')
+        foreach ($n in $names) {
+            $q = [uri]::EscapeDataString($n)
+            try { $d = (Get-Api "/proxies/$q/delay?timeout=5000&url=$u").delay; '{0,-30} {1} ms' -f $n, $d }
+            catch { '{0,-30} timeout' -f $n }
+        }
+    }
+    'reload' {
+        Send 'PUT' '/configs?force=true' @{ path = (Join-Path $PSScriptRoot 'config.yaml') } | Out-Null
+        'reloaded'
+    }
+    'log' {
+        & (Join-Path $PSScriptRoot 'mihomo.exe') -d $PSScriptRoot -f (Join-Path $PSScriptRoot 'config.yaml')
+    }
+    default { Get-Content $PSCommandPath | Select-Object -First 12 }
+}
+'@
+    }
+
+    Prepend-Path $dir
+
+    Step 'register a logon task for TUN (created disabled)' {
+        $cmd = '"{0}" -d "{1}" -f "{2}"' -f $exe, $dir, $conf
+        & (Join-Path $env:SystemRoot 'System32\schtasks.exe') /create /f /tn 'mihomo' /tr $cmd /sc onlogon /rl highest | Out-Null
+        & (Join-Path $env:SystemRoot 'System32\schtasks.exe') /change /tn 'mihomo' /disable | Out-Null
+    }
+
+    Step "= dir $dir"
+    Step '! TUN needs elevation: run mihomo.exe from an elevated shell, or enable the logon task:'
+    Step '    schtasks /change /tn mihomo /enable'
+    Step '! replace the subscription URL in config.yaml first, otherwise the groups are empty'
+}
+
+defmod clash 'Clash Verge Rev: install and config' -Cat net {
+    $curl = Join-Path $env:SystemRoot 'System32\curl.exe'
+    $app  = Get-Installed 'Clash Verge*'
+
+    if ($app) {
+        Step "= Clash Verge already installed: $($app.DisplayName) $($app.DisplayVersion)"
+    } else {
+        Step 'install Clash Verge Rev (silent)' {
+            $head = & $curl -sSI 'https://github.com/clash-verge-rev/clash-verge-rev/releases/latest'
+            $tag  = ($head | Where-Object { $_ -match '^location:' } | Select-Object -First 1) `
+                        -replace '.*/tag/', '' -replace '\s', ''
+            if (-not $tag) { throw 'cannot resolve the latest Clash Verge Rev release' }
+            $ver  = $tag.TrimStart('v')
+            $arch = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'arm64' } else { 'x64' }
+            $url  = "https://github.com/clash-verge-rev/clash-verge-rev/releases/download/$tag/Clash.Verge_${ver}_${arch}-setup.exe"
+            Curl-Get $url -Arguments '/S'
+        }
+        $app = Get-Installed 'Clash Verge*'
+    }
+
+    $dir = if ($app -and $app.InstallLocation) { $app.InstallLocation.TrimEnd('\') } else { '' }
+    if (-not $dir -or -not (Test-Path -LiteralPath $dir)) {
+        $cand = @("$env:LOCALAPPDATA\Programs\Clash Verge", "$env:ProgramFiles\Clash Verge",
+                  "${env:ProgramFiles(x86)}\Clash Verge") | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+        $dir = if ($cand) { $cand } else { "$env:LOCALAPPDATA\Programs\Clash Verge" }
+    }
+
+    if (-not $script:dry -and -not (Test-Path -LiteralPath (Join-Path $dir 'clash-verge.exe'))) {
+        Step "! clash-verge.exe not found under $dir : service setup skipped"
+        return
+    }
+
+    # TUN on Windows needs the helper service; this is the usual "TUN will not start" cause
+    $svc = Get-ChildItem -LiteralPath $dir -Filter 'clash-verge-service.exe' -Recurse -EA 0 | Select-Object -First 1
+    if (-not $svc) {
+        Step '! clash-verge-service.exe not found: enable it once from the GUI (Settings -> Service Mode)'
+    } else {
+        $state = Get-Service 'clash-verge-service' -EA 0
+        if ($state) {
+            Step "= service clash-verge-service already installed ($($state.Status))"
+        } else {
+            Step 'install the Clash Verge service (TUN prerequisite)' {
+                & $svc.FullName install
+                if ($LASTEXITCODE) { Step "! service install returned $LASTEXITCODE : use Settings -> Service Mode instead" }
+            }
+        }
+        Step 'start the Clash Verge service' {
+            $svcObj = Get-Service 'clash-verge-service' -EA 0
+            if ($svcObj -and $svcObj.Status -ne 'Running') { Start-Service 'clash-verge-service' -EA SilentlyContinue }
+            $svcObj = Get-Service 'clash-verge-service' -EA 0
+            if (-not $svcObj) { Step '! service is still missing: use Settings -> Service Mode' }
+            elseif ($svcObj.StartType -ne 'Automatic') { Set-Service 'clash-verge-service' -StartupType Automatic }
+        }
+    }
+
+    Step "= dir $dir"
+    Step '= next: launch Clash Verge, import your subscription, then Settings -> TUN mode (stack: mixed)'
+    Step '! do not run this and the mihomo module at the same time: both bind 7890/9090'
+}
+
 defmod acl 'takeown and drop stale SID ACEs' -Cat miscellaneous {
     if ((Get-CimInstance Win32_ComputerSystem -EA 0).PartOfDomain) {
         Step '! domain-joined: skip (a domain SID is not necessarily stale)'
