@@ -4,7 +4,7 @@
 #   ./arch-post-inst                  list modules, run the selection
 #   ./arch-post-inst pkg xmonad       run these modules
 #   ./arch-post-inst -d all           print the plan, change nothing
-#   ./arch-post-inst all              default + app (no gui/misc)
+#   ./arch-post-inst all              default + app (no de/gui/misc)
 #   ./arch-post-inst -n svarch        override hostname
 #
 
@@ -180,39 +180,108 @@ _plan() {
     NL=0
 }
 
-# v [-q] [-j] CMD [ARG...]  print and run a command
-# v [-q] [-j] "STEP TEXT"   a one-argument step label: prints it and returns false
-#                      in dry-run, so `if v "patch $cabal"; then ...; fi`
-#                      runs its body only for real.
-#   -q  print nothing (gate only)   -j  join the previous block
-v() {
+# _showcmd [-q] [-j] -- TEXT
+#   Print TEXT as a planned command in dry-run, otherwise as an executed one.
+#   -q  print nothing
+#   -j  join the previous block
+_showcmd() {
     local quiet=0 join=0
     while (($#)); do
         case $1 in
             -q) quiet=1; shift ;;
             -j) join=1; shift ;;
+            --) shift; break ;;
+            *)  break ;;
+        esac
+    done
+    local c="$*"
+    if ((quiet)); then return 0; fi
+    if $DRY_RUN; then
+        if ((join)); then _plan -j "$c"; else _plan "$c"; fi
+    else
+        if ((join)); then _did -j "$c"; else _did "$c"; fi
+    fi
+}
+
+# run [-q] [-j] [-s] -- CMD [ARG...]
+#   Print CMD and run it, returning its status. In dry-run, print the plan
+#   and return 0 without running CMD.
+#   -q  print nothing
+#   -j  join the previous block
+#   -s  discard the command's own output (the printed command is kept)
+run() {
+    local quiet=0 join=0 silent=0
+    while (($#)); do
+        case $1 in
+            -q) quiet=1; shift ;;
+            -j) join=1; shift ;;
+            -s) silent=1; shift ;;
+            --) shift; break ;;
+            *)  break ;;
+        esac
+    done
+    local c="$*"
+    local -a show=()
+    ((quiet)) && show+=(-q)
+    ((join)) && show+=(-j)
+    _showcmd "${show[@]}" -- "$c"
+    if $DRY_RUN; then
+        [[ -t 0 ]] || cat >/dev/null
+        return 0
+    fi
+    if ((silent)); then
+        "$@" &>/dev/null
+    else
+        "$@"
+    fi
+}
+
+# v [-q] [-j] [-k] [-s] CMD [ARG...]  print and run; abort on failure
+# v [-q] [-j] "STEP TEXT"   a one-argument step label: prints it and returns false
+#                      in dry-run, so `if v "patch $cabal"; then ...; fi`
+#                      runs its body only for real.
+#   -q  print nothing (gate only)   -j  join the previous block
+#   -k  keep going on failure: return the command's status instead of exiting;
+#       the caller must handle a non-zero status (use if/while/||)
+#   -s  silence the command's own output (the printed command is kept)
+v() {
+    local quiet=0 join=0 keep=0 silent=0
+    while (($#)); do
+        case $1 in
+            -q) quiet=1; shift ;;
+            -j) join=1; shift ;;
+            -k) keep=1; shift ;;
+            -s) silent=1; shift ;;
             *)  break ;;
         esac
     done
     local c="$*" label=0
     if (($# == 1)) && [[ $c == *" "* ]]; then label=1; fi
 
-    if $DRY_RUN; then
-        if ((!quiet)); then
-            if ((join)); then _plan -j "$c"; else _plan "$c"; fi
+    if ((label)); then
+        local -a show=()
+        ((quiet)) && show+=(-q)
+        ((join)) && show+=(-j)
+        _showcmd "${show[@]}" -- "$c"
+        if $DRY_RUN; then
+            [[ -t 0 ]] || cat >/dev/null
+            return 1
         fi
-        [[ -t 0 ]] || cat >/dev/null
-        if ((label)); then return 1; fi
         return 0
     fi
 
-    if ((!quiet)); then
-        if ((join)); then _did -j "$c"; else _did "$c"; fi
-    fi
-    if ((label)); then return 0; fi
-    "$@" || { FAIL=1; say "! $c failed"; exit 1; }
+    local -a opts=()
+    ((quiet)) && opts+=(-q)
+    ((join)) && opts+=(-j)
+    ((silent)) && opts+=(-s)
+    local rc=0
+    run "${opts[@]}" -- "$@" || rc=$?
+    ((rc == 0)) && return 0
+    ((keep)) && return "$rc"
+    FAIL=1; say "! $c failed"; exit 1
 }
 
+# try [-j] CMD [ARG...]  print and run; failure is ignored
 try() {
     local join=0
     while (($#)); do
@@ -222,18 +291,61 @@ try() {
         esac
     done
     local c="$*"
-    if $DRY_RUN; then
-        if ((join)); then _plan -j "$c"; else _plan "$c"; fi
-        [[ -t 0 ]] || cat >/dev/null
-        return 0
-    fi
-    if ((join)); then _did -j "$c"; else _did "$c"; fi
-    "$@" || say "! $c failed (ignored)"
+    local -a opts=()
+    ((join)) && opts+=(-j)
+    run "${opts[@]}" -- "$@" || say "! $c failed (ignored)"
 }
 
 abort()   { say "! $*"; FAIL=1; exit 1; }
 has()     { command -v "$1" >/dev/null 2>&1; }
 missing() { local p; for p; do pacman -Q "$p" >/dev/null 2>&1 || printf '%s ' "$p"; done; }
+
+rm_pkgs() {
+    local p q
+    local -a a=() r=() why=()
+    local -A req=() live=()
+
+    # Expand groups -> members; keep installed packages.
+    for p; do a+=( $(pacman -Sgq "$p" 2>/dev/null || pacman -Qq "$p" 2>/dev/null || true) ); done
+    ((${#a[@]})) || return 0
+    # Dedupe and keep only installed.
+    a=( $(printf '%s\n' "${a[@]}" | sort -u | { xargs -r pacman -Qq 2>/dev/null || true; }) )
+    ((${#a[@]})) || return 0
+
+    # A package can only be removed if nothing outside the removal set requires it. Iterate so a blocked package also blocks what it needs.
+    for p in "${a[@]}"; do
+        live[$p]=1
+        req[$p]=$(LC_ALL=C pacman -Qi "$p" 2>/dev/null |
+            awk -F': ' '/^Required By[[:space:]]*:/ {print $2; exit}')
+    done
+    local changed=1
+    while ((changed)); do
+        changed=0
+        for p in "${a[@]}"; do
+            [[ -n ${live[$p]:-} ]] || continue
+            for q in ${req[$p]}; do
+                [[ $q == None || -n ${live[$q]:-} ]] || { live[$p]=; changed=1; break; }
+            done
+        done
+    done
+    for p in "${a[@]}"; do
+        [[ -n ${live[$p]:-} ]] && r+=("$p")
+    done
+
+    if ((${#r[@]})); then
+        run -s -- sudo pacman -Rns --noconfirm "${r[@]}" || say "! failed to remove: ${r[*]}"
+    fi
+
+    for p in "${a[@]}"; do
+        [[ -n ${live[$p]:-} ]] && continue
+        why=()
+        for q in ${req[$p]}; do
+            [[ $q != None && -z ${live[$q]:-} ]] && why+=("$q")
+        done
+        say "! cannot remove $p (required by ${why[*]})"
+    done
+    return 0
+}
 
 # ---------------------------------------------------------------- registry
 
@@ -258,7 +370,7 @@ defmod() {
 }
 
 is_active() { [[ -z ${M_WHY[$1]:-} ]]; }
-is_sub()    { local id; for id in "${M_ORDER[@]}"; do [[ $1 == "${id}_"* || $1 == "${id}-"* ]] && return 0; done; return 1; }
+is_hidden() { [[ $1 == *-* ]]; }
 
 build_plan() {
     local id n=0
@@ -476,44 +588,6 @@ EOF
     fi
 }
 
-defmod xorg 'X server, drivers and X utilities (minimal)' -c default
-m_xorg() {
-    # Complete but minimal X, no desktop components needed.
-    #   xorg-server: pulls xorg-server-common, xkeyboard-config, xorg-xkbcomp, xorg-setxkbmap, xf86-input-libinput and mesa (libgl);
-    #   xorg-xinit: pulls xorg-xauth, xorg-xrdb and xorg-xmodmap;
-    #   adwaita-cursors: default-cursors (pulled by libxcursor) only ships an index.theme inheriting Adwaita;
-    #   xf86-input-synaptics: without the driver the touchpad InputClass fails to load.
-    say '* X server, input and cursor'
-    v sudo pacman -S --needed --noconfirm xorg-server xorg-xinit adwaita-cursors xf86-input-synaptics
-
-    # used by the shipped .xinitrc and xmonad.hs
-    say '* X utilities'
-    v sudo pacman -S --needed --noconfirm xorg-xrandr xorg-xset xorg-xrdb xorg-xmodmap xorg-xprop
-
-    # small diagnostics, drop this block if you never debug X
-    say '* X diagnostics'
-    v sudo pacman -S --needed --noconfirm xorg-xev xorg-xinput xorg-xkill xorg-xdpyinfo
-
-    # optional, uncomment as needed
-    # v sudo pacman -S --needed --noconfirm xf86-video-vesa   # modesetting refused a gpu
-    # v sudo pacman -S --needed --noconfirm xorg-fonts-misc   # legacy core fonts (12.7 MiB)
-    # v sudo pacman -S --needed --noconfirm xorg-xwayland     # X apps under niri
-    # v sudo pacman -S --needed --noconfirm xorg-server-xvfb  # headless X
-    # v sudo pacman -S --needed --noconfirm xf86-input-wacom  # pen and touchscreen
-    # v sudo pacman -S --needed --noconfirm xorg-xsetroot     # root colour with no WM
-}
-
-defmod fonts 'fonts and font cache' -c default
-m_fonts() {
-    say '* fonts'
-    v sudo pacman -S --needed --noconfirm \
-      noto-fonts noto-fonts-cjk noto-fonts-emoji \
-      adobe-source-han-sans-cn-fonts adobe-source-han-serif-cn-fonts \
-      ttf-nerd-fonts-symbols ttf-jetbrains-mono ttf-dejavu otf-unifont \
-      inter-font ttf-lxgw-wenkai-mono
-    v fc-cache -f
-}
-
 defmod rime 'fcitx5 and rime input method' -c default
 m_rime() {
     say '* fcitx5 framework'
@@ -538,10 +612,29 @@ m_rime() {
 
 GTK_IM_MODULE=fcitx
 QT_IM_MODULE=fcitx
+SDL_IM_MODULE=fcitx
+GLFW_IM_MODULE=ibus
 XMODIFIERS=@im=fcitx
 EOF
     else
-        say "= /etc/environment is already settle"
+        say "= fcitx environment is already settled"
+    fi
+
+
+    local conf=${XDG_CONFIG_HOME:-$HOME/.config}
+    local rime_lua=$conf/hypr/arch-post-inst-rime.lua
+    if [[ ! -e $rime_lua ]]; then
+        v install -d "$conf/hypr"
+        v tee "$rime_lua" >/dev/null <<'EOF'
+-- Wayland input method autostart for Hyprland, installed by the rime module.
+hl.on("hyprland.start", function()
+    hl.exec_cmd("[ -x /usr/bin/fcitx5 ] && fcitx5 -d")
+end)
+EOF
+    fi
+    if [[ -e $conf/hypr/hyprland.lua ]] &&
+        ! grep -qF 'arch-post-inst-rime' "$conf/hypr/hyprland.lua"; then
+        say '! Hyprland does not load the Rime autostart; add pcall(require, "arch-post-inst-rime") to hyprland.lua'
     fi
 
 
@@ -553,34 +646,58 @@ EOF
     fi
 }
 
-defmod xfce4 'xfce core and xephyr' -c gui
-m_xfce4() {
-    # the xfce4 group, pinned: elementary-icon-theme is a hard dependency of
-    # xfce4-settings and needs no listing; thunar-volman only acts once
-    # gvfs/udisks2 are installed (see the optional block below).
-    local miss
+defmod xorg 'xorg and openbox' -c de
+m_xorg() {
+    # Minimal bare X session: Openbox + xterm, independent of XFCE/XMonad.
+    #   xorg-server: pulls xorg-server-common, xkeyboard-config, xorg-xkbcomp, xorg-setxkbmap, xf86-input-libinput and mesa (libgl);
+    #   xorg-xinit: pulls xorg-xauth, xorg-xrdb and xorg-xmodmap;
+    #   adwaita-cursors: default-cursors (pulled by libxcursor) only ships an index.theme inheriting Adwaita;
+    #   xf86-input-synaptics: without the driver the touchpad InputClass fails to load.
 
+    say '* X server, input and cursor'
+    v sudo pacman -S --needed --noconfirm xorg-server xorg-xinit adwaita-cursors xf86-input-synaptics
+
+    say '* bare X session'
+    v sudo pacman -S --needed --noconfirm openbox xterm
+
+    # used by the session scripts and xmonad.hs
+    say '* X utilities'
+    v sudo pacman -S --needed --noconfirm xorg-xrandr xorg-xset xorg-xrdb xorg-xmodmap xorg-xprop xorg-server-xephyr
+
+    # small diagnostics, drop this block if you never debug X
+    say '* X diagnostics'
+    v sudo pacman -S --needed --noconfirm xorg-xev xorg-xinput xorg-xkill xorg-xdpyinfo
+
+    # optional, uncomment as needed
+    # v sudo pacman -S --needed --noconfirm xf86-video-vesa   # modesetting refused a gpu
+    # v sudo pacman -S --needed --noconfirm xorg-fonts-misc   # legacy core fonts (12.7 MiB)
+    # v sudo pacman -S --needed --noconfirm xorg-server-xvfb  # headless X
+    # v sudo pacman -S --needed --noconfirm xf86-input-wacom  # pen and touchscreen
+    # v sudo pacman -S --needed --noconfirm xorg-xsetroot     # root colour with no WM
+}
+m_xorg-revert() {
+    rm_pkgs xorg-server xorg-xinit adwaita-cursors xf86-input-synaptics \
+        openbox xterm xorg-xrandr xorg-xset xorg-xrdb xorg-xmodmap xorg-xprop xorg-server-xephyr \
+        xorg-xev xorg-xinput xorg-xkill xorg-xdpyinfo
+}
+
+defmod xfce4 'xfce4 desktop' -c de
+m_xfce4() {
     if [[ -n $(missing xorg-server) ]]; then
         say '! xorg-server missing, the X11 session needs the xorg module'
+        exit 1
     fi
 
-    miss=$(missing xfce4-session xfwm4 xfce4-panel xfce4-settings xfconf \
-        xfdesktop exo garcon thunar thunar-volman tumbler xfce4-terminal \
-        xfce4-appfinder xfce4-power-manager xorg-server-xephyr)
-    if [[ -n $miss ]]; then
-        say -h 'xfce core'
-        v sudo pacman -S --needed --noconfirm $miss
-    fi
+    v sudo pacman -S --needed --noconfirm xfce4 xfce4-notifyd gvfs
 
-    # optional, uncomment as needed; never install xfce4-goodies wholesale
-    # (36 packages, 26 MiB, mostly panel plugins)
-    # v sudo pacman -S --needed --noconfirm xfce4-notifyd             # 1 MiB, notifications
-    # v sudo pacman -S --needed --noconfirm gvfs                      # +55 MiB: trash, auto-mount, udisks2
     # v sudo pacman -S --needed --noconfirm gvfs-smb gvfs-mtp
     # v sudo pacman -S --needed --noconfirm xfce4-screenshooter xfce4-taskmanager
 }
+m_xfce4-revert() {
+    rm_pkgs xfce4 xfce4-notifyd elementary-xfce-icons gvfs
+}
 
-defmod xmonad 'haskell and xmonad' -c gui
+defmod xmonad 'haskell and xmonad' -c de
 m_xmonad() {
     local ghc_ver
     local GH=$HOME/.ghcup PRF=$HOME/.notes.d/share/nix-etc/profile
@@ -675,7 +792,6 @@ END {
         say "= hls is already installed"
     fi
 
-    m_xmonad-clean
 
     if [[ ! -e $HOME/.config/xmonad ]]; then
         v ln -s "$HOME/.notes.d/share/xmonad" "$HOME/.config/xmonad"
@@ -688,6 +804,8 @@ END {
         say "= xmonad is installed ($GH/cabal/bin/xmonad)"
     fi
 
+    m_xmonad-trim
+
     v sudo pacman -S --needed --noconfirm \
       rofi alacritty nautilus feh picom \
       dunst xss-lock slock flameshot \
@@ -697,7 +815,7 @@ END {
 
     v xmonad --recompile
 }
-m_xmonad-clean() {
+m_xmonad-trim() {
     local ghc_ver
     local GH=$HOME/.ghcup
 
@@ -711,6 +829,463 @@ m_xmonad-clean() {
     say '* clean GHC docs and profiling static libs'
     try find "$GH/ghc" -path '*/share/doc' -prune -exec rm -rf -- {} +
     try -j find "$GH/ghc" -name '*_p.a' -delete
+}
+m_xmonad-revert() {
+    rm_pkgs ghcup-hs-bin rofi alacritty nautilus feh picom dunst xss-lock slock flameshot btop xdotool brightnessctl xcolor arandr blueman
+    try yay -Rns --noconfirm unclutter-xfixes-git
+    try rm -f "$HOME/.config/xmonad"
+    try rm -rf "$HOME/.cache/xmonad" "$HOME/.ghcup"
+}
+
+m_wayland-() {
+    say '* wayland session support'
+    v sudo pacman -S --needed --noconfirm \
+        libinput libinput-tools \
+        xorg-xwayland xdg-utils xdg-user-dirs \
+        qt5-wayland qt6-wayland \
+        xdg-desktop-portal xdg-desktop-portal-gtk \
+        wl-clipboard grim slurp swaybg
+
+    # enables the circular scroll for libinput
+    local quirks=/etc/libinput/local-overrides.quirks
+    if grep -qsF 'CF-SV9 circular trackpad' "$quirks"; then
+        say '= libinput circular-touchpad quirk is already configured'
+    else
+        v sudo install -d /etc/libinput
+        v sudo tee -a "$quirks" >/dev/null <<'EOF'
+
+# Panasonic Let's Note CF-SV9 (Synaptics TM3562-003, i2c 06cb:cdea)
+[Panasonic Let's Note CF-SV9 circular trackpad]
+MatchBus=i2c
+MatchVendor=0x06CB
+MatchProduct=0xCDEA
+MatchDMIModalias=dmi:*svnPanasonicCorporation*:pnCFSV9*
+ModelCircularTouchpad=1
+EOF
+        say '= restart the Wayland session to reload libinput quirks'
+    fi
+}
+m_wayland-revert() {
+    rm_pkgs libinput libinput-tools xorg-xwayland xdg-utils xdg-user-dirs \
+        qt5-wayland qt6-wayland \
+        xdg-desktop-portal xdg-desktop-portal-gtk \
+        wl-clipboard grim slurp swaybg
+}
+
+defmod hyprland 'wayland and hyprland desktop' -c de
+m_hyprland() {
+    m_wayland-
+
+    say '* hyprland, portal and polkit'
+    v sudo pacman -S --needed --noconfirm hyprland xdg-desktop-portal-hyprland hyprpolkitagent
+
+    say '* desktop components'
+    v sudo pacman -S --needed --noconfirm waybar wofi mako hypridle hyprlock alacritty
+
+    local conf=${XDG_CONFIG_HOME:-$HOME/.config}
+    local hypr=$conf/hypr bar=$conf/waybar mako=$conf/mako
+    local hyprlua=$hypr/hyprland.lua
+    local write_hypr=0 custom_hypr=0 backup=
+    local -a kept=()
+
+    if [[ ! -d $hypr || ! -d $bar || ! -d $mako ]]; then
+        v install -d "$hypr" "$bar" "$mako"
+    fi
+
+    if [[ ! -e $hyprlua ]]; then
+        write_hypr=1
+    elif grep -qF 'Generated by arch-post-inst' "$hyprlua" 2>/dev/null; then
+        kept+=("$hyprlua")
+    elif grep -qF 'AUTOGENERATED HYPRLAND CONFIG' "$hyprlua" 2>/dev/null; then
+        backup=$hyprlua.arch-post-inst.bak
+        if [[ -e $backup ]]; then
+            backup=$backup.$(date +%Y%m%d%H%M%S)
+        fi
+        v cp -p "$hyprlua" "$backup"
+        write_hypr=1
+    else
+        kept+=("$hyprlua")
+        custom_hypr=1
+    fi
+
+    if ((write_hypr)); then
+        v tee "$hyprlua" >/dev/null <<'EOF'
+-- Generated by arch-post-inst. Edit freely; the installer will not overwrite this file.
+--
+-- Hyprland 0.55+ Lua configuration.
+
+-- Keep each output at its preferred mode with unit scaling; "auto" scaling
+-- can select fractional scaling and make the logical resolution look wrong.
+hl.monitor({
+    output = "",
+    mode = "preferred",
+    position = "auto",
+    scale = 1,
+})
+
+-- Session-local toolkit selection. Input method variables stay in
+-- /etc/environment because the X11 sessions need them too.
+hl.env("GDK_BACKEND", "wayland,x11,*")
+hl.env("QT_QPA_PLATFORM", "wayland;xcb")
+hl.env("MOZ_ENABLE_WAYLAND", "1")
+
+hl.config({
+    input = {
+        kb_layout = "us",
+        follow_mouse = 1,
+        touchpad = {
+            -- Match the X11 synaptics configuration.  CircScrollDelta 0.5
+            -- plus VertScrollDelta 100 means 2 wheel notches per radian;
+            -- libinput circular scrolling emits ~41.67 units/radian on this
+            -- 44mm touchpad and a wheel notch is 15 units, so
+            -- 2 * 15 / 41.67 ~= 0.72.
+            natural_scroll = false,
+            scroll_factor = 0.72,
+            -- Match the X11 synaptics tap configuration: left/right/middle.
+            tap_to_click = true,
+            tap_and_drag = true,
+            tap_button_map = "lrm",
+            disable_while_typing = true,
+        },
+    },
+})
+
+-- Panasonic Let's Note CF-SV9 circular touchpad.  The libinput quirk is
+-- installed by the wayland support helper and scroll_method is left unset,
+-- so libinput's default method (circular) is used.
+-- Pointer speed mirrors the X11 synaptics defaults MinSpeed=0.4 /
+-- MaxSpeed=0.7: libinput's flat factor is 0.2968 * (1 + sensitivity), so
+-- sensitivity 0.35 gives ~0.40.
+hl.device({
+    name = "synaptics-tm3562-003",
+    accel_profile = "flat",
+    sensitivity = 0.35,
+})
+
+-- Chromium/Edge scale finger-source scrolling by 10x on Wayland when
+-- WaylandUnscaledTouchpadScrolling is off; compensate so scrolling in Edge
+-- matches the X11 session.
+hl.window_rule({
+    name = "edge-scroll-parity",
+    match = { class = "^(microsoft-edge|msedge-.*)$" },
+    scroll_touchpad = 0.48,
+})
+
+hl.config({
+    general = {
+        gaps_in = 5,
+        gaps_out = 10,
+        border_size = 2,
+        col = {
+            active_border = { colors = { "rgba(89b4faff)" }, angle = 45 },
+            inactive_border = "rgba(45475aff)",
+        },
+        layout = "dwindle",
+    },
+})
+
+hl.config({
+    decoration = {
+        rounding = 6,
+        active_opacity = 1.0,
+        inactive_opacity = 0.97,
+        shadow = {
+            enabled = true,
+            range = 8,
+            render_power = 3,
+            color = 0x00000033,
+        },
+        blur = {
+            enabled = false,
+        },
+    },
+})
+
+hl.config({
+    animations = {
+        enabled = true,
+    },
+})
+
+hl.config({
+    dwindle = {
+        preserve_split = true,
+    },
+})
+
+local mainMod = "SUPER"
+local terminal = "alacritty"
+local menu = "wofi --show drun"
+
+hl.bind(mainMod .. " + Return", hl.dsp.exec_cmd(terminal))
+hl.bind(mainMod .. " + D", hl.dsp.exec_cmd(menu))
+hl.bind(mainMod .. " + Q", hl.dsp.window.close())
+hl.bind(mainMod .. " + SHIFT + E", hl.dsp.exit())
+hl.bind(mainMod .. " + F", hl.dsp.window.fullscreen({ mode = "fullscreen", action = "toggle" }))
+hl.bind(mainMod .. " + V", hl.dsp.window.float({ action = "toggle" }))
+hl.bind(mainMod .. " + P", hl.dsp.window.pseudo())
+hl.bind(mainMod .. " + J", hl.dsp.layout("togglesplit"))
+hl.bind(mainMod .. " + L", hl.dsp.exec_cmd("pidof hyprlock || hyprlock"))
+
+hl.bind(mainMod .. " + left", hl.dsp.focus({ direction = "left" }))
+hl.bind(mainMod .. " + right", hl.dsp.focus({ direction = "right" }))
+hl.bind(mainMod .. " + up", hl.dsp.focus({ direction = "up" }))
+hl.bind(mainMod .. " + down", hl.dsp.focus({ direction = "down" }))
+hl.bind(mainMod .. " + SHIFT + left", hl.dsp.window.move({ direction = "left" }))
+hl.bind(mainMod .. " + SHIFT + right", hl.dsp.window.move({ direction = "right" }))
+hl.bind(mainMod .. " + SHIFT + up", hl.dsp.window.move({ direction = "up" }))
+hl.bind(mainMod .. " + SHIFT + down", hl.dsp.window.move({ direction = "down" }))
+
+for i = 1, 5 do
+    hl.bind(mainMod .. " + " .. i, hl.dsp.focus({ workspace = i }))
+    hl.bind(mainMod .. " + SHIFT + " .. i, hl.dsp.window.move({ workspace = i }))
+end
+
+hl.bind(mainMod .. " + S", hl.dsp.exec_cmd([[grim -g "$(slurp)" - | wl-copy]]))
+hl.bind("Print", hl.dsp.exec_cmd("grim - | wl-copy"))
+hl.bind(mainMod .. " + mouse:272", hl.dsp.window.drag(), { mouse = true })
+hl.bind(mainMod .. " + mouse:273", hl.dsp.window.resize(), { mouse = true })
+
+-- Load optional integrations before the session autostarts, so the input
+-- method is running before other startup programs open.
+pcall(require, "arch-post-inst-rime")
+
+hl.on("hyprland.start", function()
+    hl.exec_cmd("swaybg -c 1e1e2e")
+    hl.exec_cmd("waybar")
+    hl.exec_cmd("mako")
+    hl.exec_cmd("hypridle")
+    hl.exec_cmd("systemctl --user start hyprpolkitagent")
+end)
+EOF
+    fi
+
+    if [[ -e $hypr/hypridle.conf ]]; then
+        kept+=("$hypr/hypridle.conf")
+    else
+        v tee "$hypr/hypridle.conf" >/dev/null <<'EOF'
+general {
+    lock_cmd = pidof hyprlock || hyprlock
+    before_sleep_cmd = loginctl lock-session
+    after_sleep_cmd = hyprctl dispatch dpms on
+}
+
+listener {
+    timeout = 300
+    on-timeout = hyprctl dispatch dpms off
+    on-resume = hyprctl dispatch dpms on
+}
+
+listener {
+    timeout = 900
+    on-timeout = loginctl lock-session
+}
+EOF
+    fi
+
+    if [[ -e $hypr/hyprlock.conf ]]; then
+        kept+=("$hypr/hyprlock.conf")
+    else
+        v tee "$hypr/hyprlock.conf" >/dev/null <<'EOF'
+background {
+    color = rgba(1e1e2eff)
+}
+
+input-field {
+    size = 300, 50
+    outline_thickness = 2
+    dots_size = 0.25
+    dots_spacing = 0.3
+    dots_center = true
+    outer_color = rgba(89b4faff)
+    inner_color = rgba(313244cc)
+    font_color = rgba(cdd6f4ff)
+    fade_on_empty = false
+    hide_input = false
+    placeholder_text = Password
+    position = 0, -80
+    halign = center
+    valign = center
+}
+
+label {
+    text = $TIME
+    color = rgba(cdd6f4ff)
+    font_size = 64
+    font_family = sans-serif
+    position = 0, -180
+    halign = center
+    valign = center
+}
+EOF
+    fi
+
+    if [[ -e $bar/config.jsonc ]]; then
+        kept+=("$bar/config.jsonc")
+    else
+        v tee "$bar/config.jsonc" >/dev/null <<'EOF'
+{
+    "layer": "top",
+    "position": "top",
+    "height": 32,
+    "spacing": 6,
+    "margin-top": 6,
+    "margin-left": 10,
+    "margin-right": 10,
+    "modules-left": ["hyprland/workspaces", "hyprland/window"],
+    "modules-center": ["clock"],
+    "modules-right": ["network", "battery", "tray"],
+    "hyprland/workspaces": {
+        "format": "{name}",
+        "on-click": "activate",
+        "all-outputs": true
+    },
+    "hyprland/window": {
+        "separate-outputs": true,
+        "max-length": 50
+    },
+    "clock": {
+        "format": "{:%m-%d %H:%M}",
+        "interval": 60
+    },
+    "network": {
+        "format-wifi": "{essid} {signalStrength}%",
+        "format-ethernet": "ethernet",
+        "format-disconnected": "offline",
+        "tooltip-format": "{ifname}",
+        "tooltip-format-wifi": "{essid} {signalStrength}%"
+    },
+    "battery": {
+        "format": "{capacity}%",
+        "format-charging": "charging {capacity}%",
+        "format-full": "full {capacity}%",
+        "states": {
+            "warning": 30,
+            "critical": 15
+        }
+    },
+    "tray": {
+        "spacing": 10
+    }
+}
+EOF
+    fi
+
+    if [[ -e $bar/style.css ]]; then
+        kept+=("$bar/style.css")
+    else
+        v tee "$bar/style.css" >/dev/null <<'EOF'
+* {
+    font-family: "Sans", "Noto Sans CJK SC", sans-serif;
+    font-size: 13px;
+    border: none;
+    border-radius: 0;
+    min-height: 0;
+}
+
+window#waybar {
+    background: transparent;
+    color: #cdd6f4;
+}
+
+.modules-left,
+.modules-center,
+.modules-right {
+    background: rgba(24, 24, 37, 0.92);
+    border-radius: 8px;
+    padding: 0 8px;
+}
+
+#workspaces button {
+    color: #6c7086;
+    background: transparent;
+    padding: 0 6px;
+    border-radius: 6px;
+}
+
+#workspaces button.active {
+    color: #1e1e2e;
+    background: #89b4fa;
+}
+
+#workspaces button:hover {
+    color: #cdd6f4;
+    background: #313244;
+}
+
+#window {
+    color: #bac2de;
+    padding: 0 6px;
+}
+
+#clock {
+    color: #cdd6f4;
+    font-weight: bold;
+}
+
+#network,
+#battery,
+#tray {
+    padding: 0 6px;
+}
+
+#battery.warning {
+    color: #f9e2af;
+}
+
+#battery.critical {
+    color: #f38ba8;
+}
+EOF
+    fi
+
+    if [[ -e $mako/config ]]; then
+        kept+=("$mako/config")
+    else
+        v tee "$mako/config" >/dev/null <<'EOF'
+font=sans-serif 11
+background-color=#181825ee
+text-color=#cdd6f4
+border-color=#45475a
+border-size=2
+border-radius=8
+width=360
+height=180
+margin=12
+padding=12
+anchor=top-right
+default-timeout=5000
+max-visible=5
+EOF
+    fi
+
+    if ((${#kept[@]})); then
+        say "! kept existing configuration: ${kept[*]}"
+    fi
+    if ((custom_hypr)) && ! grep -qF 'pcall(require, "arch-post-inst-rime")' "$hyprlua"; then
+        say '! Hyprland config was not changed; add pcall(require, "arch-post-inst-rime") to load the Rime autostart'
+    fi
+    if [[ -e $hypr/hyprland.conf ]] &&
+        grep -qF 'Hyprland defaults generated once by arch-post-inst' "$hypr/hyprland.conf"; then
+        say "! obsolete $hypr/hyprland.conf is ignored; Hyprland reads hyprland.lua"
+    fi
+    say '= start Hyprland from the display manager or with "Hyprland" on a TTY'
+}
+m_hyprland-revert() {
+    rm_pkgs hyprland xdg-desktop-portal-hyprland hyprpolkitagent \
+            waybar wofi mako hypridle hyprlock alacritty
+    say "! remove wayland with wayland-revert action"
+}
+
+defmod fonts 'fonts and font cache' -c gui
+m_fonts() {
+    say '* fonts'
+    v sudo pacman -S --needed --noconfirm \
+      noto-fonts noto-fonts-cjk noto-fonts-emoji \
+      adobe-source-han-sans-cn-fonts adobe-source-han-serif-cn-fonts \
+      ttf-nerd-fonts-symbols ttf-jetbrains-mono ttf-dejavu otf-unifont \
+      inter-font ttf-lxgw-wenkai-mono
+    v fc-cache -f
 }
 
 defmod edge 'edge: install and config' -c gui
@@ -880,14 +1455,16 @@ m_services() {
 defmod clean 'cache cleanup' -c misc
 m_clean() {
     has paccache && try sudo paccache -rk3
+    has yay && try yay -Scc --noconfirm
+    local pkgs=$(pacman -Qdtq) || true
+    [[ -n "$pkgs" ]] && try sudo pacman -Rs --noconfirm $pkgs
+
     try sudo journalctl --vacuum-time=7d
-    has yay  && try yay -Sc --noconfirm
+    [[ -d $HOME/.cache ]] && try find "$HOME/.cache" -mindepth 1 -maxdepth 1 -atime +14 -delete
+
     has npm  && try npm cache clean --force
     has pip  && try pip cache purge
     has pnpm && try pnpm store prune
-    if [[ -d $HOME/.cache ]]; then
-        try find "$HOME/.cache" -mindepth 1 -maxdepth 1 -atime +14 -delete
-    fi
 }
 
 # ---------------------------------------------------------------- checks
@@ -904,16 +1481,38 @@ check_modules() {
         case $fn in m_*) ;; *) continue ;; esac
         base=${fn#m_}; base=${base%_when}
         [[ -n ${M_DESC[$base]:-} ]] && continue
-        is_sub "$base" || { say "! $fn has no defmod and is not a sub-action"; exit 2; }
+        is_hidden "$base" || { say "! $fn has no defmod and is not a hidden module"; exit 2; }
     done < <(declare -F | awk '{print $NF}')
 }
 
 # ---------------------------------------------------------------- menu
 
+category_order() {
+    local id c
+    local -A seen=([default]=1)
+    local -a cats=(default)
+    for id in "${M_ORDER[@]}"; do
+        c=${M_CAT[$id]}
+        [[ -n ${seen[$c]:-} ]] && continue
+        seen[$c]=1
+        cats+=("$c")
+    done
+    printf '%s\n' "${cats[@]}"
+}
+
+hidden_modules() {
+    local fn
+    for fn in $(declare -F | awk '{print $NF}'); do
+        fn=${fn#m_}
+        is_hidden "$fn" && printf '%s\n' "$fn"
+    done
+}
+
 show_list() {
     local cat id any
+    local -a hidden=()
     say -h "$(uname -srm) / $PCNAME"
-    for cat in default app gui misc; do
+    while IFS= read -r cat; do
         any=0
         for id in "${M_ORDER[@]}"; do [[ ${M_CAT[$id]} == "$cat" ]] && { any=1; break; }; done
         ((any)) || continue
@@ -927,20 +1526,35 @@ show_list() {
             fi
         done
         NL=0
-    done
+    done < <(category_order)
+    mapfile -t hidden < <(hidden_modules)
+    if ((${#hidden[@]})); then
+        printf '  hi) %s\n' "${hidden[*]}" >&2
+        NL=0
+    fi
     _nl
     say "config: $CONF_FILE"
 }
 
 show_help() {
+    local cat id
+    local -a hidden=()
     cat >&2 <<EOF
 
-arch-post-inst.sh [module|category ...] [-d] [-h]
+arch-post-inst [module|category ...] [-d] [-h]
 
-  default   pkg cust repo nix xorg fonts ime xfce xmonad edge cfg
-  app       apps services
-  misc      clean
-  all       default + app (excludes gui/misc)
+EOF
+    while IFS= read -r cat; do
+        printf '  %-9s' "$cat" >&2
+        for id in "${M_ORDER[@]}"; do
+            [[ ${M_CAT[$id]} == "$cat" ]] && printf ' %s' "$id" >&2
+        done
+        printf '\n' >&2
+    done < <(category_order)
+    mapfile -t hidden < <(hidden_modules)
+    ((${#hidden[@]})) && printf '  hidden    %s\n' "${hidden[*]}" >&2
+    cat >&2 <<EOF
+  all       default + app (excludes de/gui/misc)
   -d, --dry-run    print the plan, change nothing
   -n, --hostname   hostname (default svarch)
   -h, --help       this help
@@ -959,7 +1573,7 @@ resolve_selection() {
             [[ -z $t ]] && continue
             if [[ $t == all ]]; then
                 for id in "${M_ORDER[@]}"; do
-                    case ${M_CAT[$id]} in gui|misc) continue ;; esac
+                    case ${M_CAT[$id]} in de|gui|misc) continue ;; esac
                     is_active "$id" && picked+=("$id")
                 done
             elif [[ $t =~ ^[0-9]+$ ]]; then
@@ -974,7 +1588,7 @@ resolve_selection() {
                 fi
             elif [[ -n ${M_DESC[$t]:-} ]]; then
                 if is_active "$t"; then picked+=("$t"); else say "skip $t: ${M_WHY[$t]}"; fi
-            elif is_sub "$t"; then
+            elif is_hidden "$t"; then
                 picked+=("$t")
             else
                 hit=

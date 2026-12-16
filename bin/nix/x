@@ -2,7 +2,8 @@
 
 if [ ".$1" = ".-h" -o ".$1" = ".--help" ]; then
     echo "x  xmonad  : for x11"
-    echo "xw   niri  : for wayland"
+    echo "x  xorg    : bare X (openbox)"
+    echo "xw   niri|labwc : for wayland"
     echo "xx   xfce  : for nested"
     exit
 elif [ ".$1" = ".niri" ]; then
