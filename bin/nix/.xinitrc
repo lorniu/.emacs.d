@@ -6,6 +6,10 @@
 # session
 
 case ${1:-xmonad} in
+    org|xorg|openbox)
+        xterm -geometry 100x30+60+60 &
+        exec openbox-session
+        ;;
     fce|xfce)
         exec startxfce4
         ;;

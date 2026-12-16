@@ -74,8 +74,11 @@
             standard-themes nano-theme gruvbox-theme srcery-theme ; themes
             vlf nov pdf-tools ; file
 
+            ;; AI
+            gptel agent-shell agent-shell-attention
+
             ;; external
-            gptel ghostel
+            ghostel
             disk-usage memory-usage
             pyim ; input method
             magit git-timemachine ssh-agency git-modes ghub ; git

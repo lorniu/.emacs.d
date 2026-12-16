@@ -2,8 +2,10 @@
 
 if [ ".$1" = ".-h" -o ".$1" = ".--help" ]; then
     echo "x  xmonad  : for x11"
-    echo "xw   niri  : for wayland"
+    echo "x  xorg    : bare X (openbox)"
+    echo "xw   niri|labwc : for wayland"
     echo "xx   xfce  : for nested"
+    echo "logs: ~/.local/state/x-freeze/latest"
     exit
 elif [ ".$1" = ".niri" ]; then
     xw niri
@@ -11,4 +13,39 @@ fi
 
 SESSION=${1:-xmonad}
 
-/usr/bin/startx "$HOME/.emacs.d/bin/nix/.xinitrc" $SESSION 1>$HOME/.cache/.xsession-log 2>$HOME/.cache/.xsession-error
+LOG_ROOT="$HOME/.local/state/x-freeze"
+XORG_STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/xorg"
+RUN_ID="$(date +%Y%m%d-%H%M%S)-$$"
+RUN_DIR="$LOG_ROOT/sessions/$RUN_ID"
+mkdir -p "$RUN_DIR/previous" "$HOME/.cache"
+chmod 700 "$LOG_ROOT" "$LOG_ROOT/sessions" "$RUN_DIR" "$RUN_DIR/previous" 2>/dev/null || true
+
+# Preserve the files Xorg itself only keeps as .log/.log.old.  The next X
+# launch is the only opportunity to save the previous frozen session.
+for file in \
+    "$XORG_STATE_DIR/Xorg.0.log" \
+    "$XORG_STATE_DIR/Xorg.0.log.old" \
+    "$HOME/.cache/.xsession-log" \
+    "$HOME/.cache/.xsession-error"; do
+    [ -f "$file" ] && cp -p -- "$file" "$RUN_DIR/previous/" 2>/dev/null
+done
+
+: > "$HOME/.cache/.xsession-log"
+: > "$HOME/.cache/.xsession-error"
+ln -sfn "$RUN_DIR" "$LOG_ROOT/latest"
+
+# Xorg normally suppresses core dumps.  Xmonad and the other session clients
+# inherit this soft limit; systemd-coredump stores any resulting core.
+ulimit -c unlimited 2>/dev/null || true
+
+/usr/bin/python3 "$HOME/.local/bin/xsession-monitor" "$RUN_DIR" "$$" --prune &
+MONITOR_PID=$!
+
+/usr/bin/startx "$HOME/.emacs.d/bin/nix/.xinitrc" "$SESSION" -- \
+    -logverbose "${XORG_LOGVERBOSE:-7}" \
+    1>"$HOME/.cache/.xsession-log" 2>"$HOME/.cache/.xsession-error"
+STATUS=$?
+
+kill -TERM "$MONITOR_PID" 2>/dev/null || true
+wait "$MONITOR_PID" 2>/dev/null || true
+exit "$STATUS"

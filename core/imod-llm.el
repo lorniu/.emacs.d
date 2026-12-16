@@ -31,3 +31,23 @@
           (put-text-property start end 'gptel (intern role)))
         (message "Region marked as %s" role))
     (message "No region specified, action canceled")))
+
+(xzz agent-shell
+  :bind (("C-c A"   . agent-shell)
+         ("C-c C-A" . agent-shell-new-shell))
+  :init
+  (setq agent-shell-preferred-agent-config '(preselect . deepseek)
+        agent-shell-session-restore-verbosity 'minimal ;; dsh ACP lacks session/load; minimal uses session/resume.
+        agent-shell-deepseek-default-config-options
+        `(("model" . ,(json-encode (list "deepseek-account" "deepseek-flash")))
+          ("reasoning_effort" . "high")))
+  (setq agent-shell-show-cost-indicator t)
+  ;; Ask for new/resumed session on start; use 'new to always start fresh.
+  (setq agent-shell-session-strategy 'prompt)
+  ;; Keep the shell visible when following file links.
+  (setq agent-shell-file-display-action '((display-buffer-reuse-window display-buffer-pop-up-window)))
+  :config
+  (require 'agent-shell-attention)
+  (setopt agent-shell-attention-render-function #'agent-shell-attention-render-active)
+  (setopt agent-shell-attention-notify-function #'agent-shell-attention-notify-default)
+  (agent-shell-attention-mode 1))
