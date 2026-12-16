@@ -86,7 +86,11 @@
   (find-file ime:rime-user-data-dir))
 
 (ime:with-file fcitx:profile
-  "[Groups/0]
+  (let ((dir (expand-file-name "conf" ime:fcitx-user-data-dir)))
+    (make-directory dir t)
+    (with-temp-file (expand-file-name "rime.conf" dir)
+      (insert "InputState=Program\n"))
+    "[Groups/0]
 Name=Default
 Default Layout=us
 DefaultIM=rime
@@ -96,7 +100,7 @@ Name=rime
 Layout=
 
 [GroupOrder]
-0=Default"
+0=Default")
   IS-NIX)
 
 (ime:with-file fcitx:conf/classicui.conf
@@ -141,7 +145,7 @@ DarkTheme=Material-Color-Indigo"
     - { when: composing, accept: Alt+v,     send: Page_Up }
     - { when: has_menu,  accept: Control+m, send: Return }
     - { when: composing, accept: Control+m, send: Return }
-    - { when: always, accept: Control+Shift+f9, toggle: full_shape }
+    - { when: always, accept: Control+Shift+F9, toggle: full_shape }
   switcher/hotkeys: [Control+Shift+F8]
   \"punctuator/half_shape/`\": \"`\"
   \"punctuator/full_shape/`\": \"`\"
@@ -149,9 +153,14 @@ DarkTheme=Material-Color-Indigo"
 
 (ime:with-file rime:squirrel.custom.yaml
   "patch:
+  app_options:
+    # macOS bundle IDs. Find one with:
+    #   osascript -e 'id of app \"Alacritty\"'
+    com.apple.Terminal: { ascii_mode: true }
+    org.gnu.Emacs: { ascii_mode: true }
   style/candidate_list_layout: linear
-  show_notifications_when: never"
-  IS-MAC)
+  show_notifications_when: never
+" IS-MAC)
 
 (ime:with-file rime:weasel.custom.yaml
   "patch:
@@ -171,6 +180,18 @@ DarkTheme=Material-Color-Indigo"
   style/display_tray_icon: true # disable sys-im-icon on taskbar
   style/color_scheme: google
 " IS-WIN)
+
+(ime:with-file rime:fcitx5.custom.yaml
+  "# Keys are fcitx5 program names, not executable names. List them with:
+#   dbus-send --print-reply=literal --dest=org.fcitx.Fcitx5 /controller org.fcitx.Fcitx.Controller1.DebugInfo
+patch:
+  app_options:
+    urxvt: { ascii_mode: true }
+    alacritty: { ascii_mode: true }
+    xfce4-terminal: { ascii_mode: true }
+    rofi: { ascii_mode: true }
+    emacs: { ascii_mode: true }
+" IS-NIX)
 
 (ime:with-file rime:rime_ice.custom.yaml
   (concat "patch:
@@ -260,7 +281,8 @@ Execute commands to generate files:
   M-x ime/rime:default.custom.yaml   # Global
   M-x ime/rime:wanxiang-lmdg.gram    # Rime Gramma (Download)
   M-x ime/rime:rime_ice.custom.yaml  # Rime Schema
-  M-x ime/fcitx:profile              # Fcitx
+  M-x ime/rime:fcitx5.custom.yaml    # Rime app options
+  M-x ime/fcitx:profile              # Fcitx (also writes conf/rime.conf)
   M-x ime/fcitx:conf/classicui.conf  # Fcitx Theme (Optional)
 
 Others:
@@ -281,7 +303,7 @@ Then reboot, all will be OK." ime:rime-user-data-dir ime:rime-user-data-dir)))
 Execute commands to generate files:
 
   M-x ime/rime:default.custom.yaml   # Global
-  M-x ime/rime:squirrel.custom.yaml  # Style
+  M-x ime/rime:squirrel.custom.yaml  # Style & app options
   M-x ime/rime:wanxiang-lmdg.gram    # Gramma (Download)
   M-x ime/rime:rime_ice.custom.yaml  # Schema
 
@@ -403,12 +425,15 @@ Q(iu) W(ia,ua) E(e) R(uan) T(ue,ve) Y(ing,uai) U(sh,u) I (ch,i) O(o,uo) P(un)\n
 a aa | ang ah | e ee | eng eg | o oo | ai an ao ei en er ou")))
 
 (when IS-NIX
-  (defun ime/reload-rime ()
-    "Helper to reload/redeploy fcitx/rime."
+  (defun ime/rebuild-rime ()
+    "Helper to rebuild rime."
     (interactive)
     (pdd-chain t
-      (lambda () (pdd-exec [fcitx5-remote -e]))
-      (lambda () (pdd-exec [rime_deployer --build] :fail #'ignore))
-      (lambda () (pdd-exec [fcitx5-remote -c]))
-      (lambda () (message "Reload done."))
+      (lambda ()
+        (pdd-exec [rime_deployer --build]
+          ime:rime-user-data-dir
+          "/usr/share/rime-data"
+          (expand-file-name "build" ime:rime-user-data-dir)))
+      (lambda () (pdd-exec [fcitx5 -r -d]))
+      (lambda () (message "Rime rebuild and fcitx5 restart done."))
       :fail (lambda (r) (message "> %s" r)))))

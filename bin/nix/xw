@@ -23,8 +23,11 @@ case ${1:-niri} in
         # pacman -S xfce4 labwc
         exec startxfce4 --wayland
         ;;
+    labwc|wayland)
+        exec labwc
+        ;;
     *)
-        # pacman -S niri xwayland-satellite
+        # pacman -S niri
         exec niri-session
         ;;
 esac
